@@ -24,7 +24,7 @@ import {
   type RigSpec,
 } from "./rigSpec";
 import { makeMonsterRig as makeProceduralRig, type Rig } from "./rigs";
-import { edgeAt, sampleSwing, styleSwings, WEAPON_STYLES, type Swing, type SwingKey, type WeaponKind, type WeaponStyle } from "./swings";
+import { edgeAt, sampleSwing, styleSwings, WEAPON_STYLES, type Swing, type SwingKey, type SwingPose, type WeaponKind, type WeaponStyle } from "./swings";
 import { aimArm, BREATH_PERIOD, haftReach, orientBone, solveElbow, strideFromThighs, type ArmAim, type ArmPose } from "./armPose";
 
 /**
@@ -110,7 +110,18 @@ interface PosedBody {
   arms: PosedArm[];
   /** Each leg's thigh and shin bones (left, right), for reading the stride. */
   legs: [THREE.Object3D, THREE.Object3D][] | null;
+  /** The hips, and each leg's thigh, shin and ankle (left, right), for stepping into a swing. */
+  hips: THREE.Object3D | null;
+  stance: { upper: THREE.Object3D; elbow: THREE.Object3D; hand: THREE.Object3D }[] | null;
 }
+
+/** What drives the held weapon and the body around it for a frame: a swing's pose, or the stance. */
+type WeaponDrive = SwingPose & { edge: THREE.Vector3; w: number; swing: boolean };
+
+/** How much of a swing's chest twist the hips take (the chest turns the rest on top of them). */
+const HIP_TWIST_SHARE = 0.4;
+/** How high a stepping foot lifts, in leg lengths, per leg length a second it slides. */
+const STEP_LIFT = 0.06;
 
 /** Most the haft turns off the right fist's grip to lie toward the left palm (radians). */
 const HAFT_TURN = THREE.MathUtils.degToRad(40);
@@ -142,6 +153,7 @@ class AnimRig implements ModelRig {
   /** Bones moved after the mixer, with the clip's local rotations: put back before the next update,
    * since the mixer skips rewriting a bone whose keyed value has not changed. */
   private saved = new Map<THREE.Object3D, THREE.Quaternion>();
+  private savedPos = new Map<THREE.Object3D, THREE.Vector3>();
   /** The stride's reach, tracked from the thighs, so the arm swing spans -1 to 1 at any clip. */
   private strideAmp = 0.5;
   /** A two-handed weapon in the right fist: the left hand closes on its haft, which runs free this
@@ -358,12 +370,19 @@ class AnimRig implements ModelRig {
     }
     const chest = this.bone("chest");
     const legs = ([["upperLegL", "lowerLegL"], ["upperLegR", "lowerLegR"]] as const).map(([t, s]) => [this.bone(t), this.bone(s)]);
+    // The ankle: the shin's child bone that runs on to the foot.
+    const stance = legs.map(([thigh, shin]) => {
+      const ankle = shin?.children.find((c) => (c as THREE.Bone).isBone);
+      return thigh && shin && ankle ? { upper: thigh, elbow: shin, hand: ankle } : null;
+    });
     return {
       chest,
       head: this.bone("head"),
       chestRest: chest ? groupQ.clone().invert().multiply(AnimRig.worldQ(chest)) : new THREE.Quaternion(),
       arms,
       legs: legs.every(([t, s]) => t && s) ? (legs as [THREE.Object3D, THREE.Object3D][]) : null,
+      hips: this.bone("hips"),
+      stance: stance.every((l) => l) ? (stance as { upper: THREE.Object3D; elbow: THREE.Object3D; hand: THREE.Object3D }[]) : null,
     };
   }
 
@@ -427,6 +446,11 @@ class AnimRig implements ModelRig {
     this.group.updateWorldMatrix(true, true);
     this.group.getWorldQuaternion(AnimRig.bodyQ);
 
+    // A swing steps and braces the legs under it before anything above the hips is posed.
+    const swings = drive.filter((d) => d.swing);
+    const wSwing = Math.min(1, swings.reduce((sum, d) => sum + d.w, 0));
+    if (wSwing > 0) this.footwork(swings[0]!, wSwing);
+
     // The stride: +1 with the right thigh forward (the left arm's front), -1 the other way.
     let stride = 0;
     if (body.legs && wGait > 0) {
@@ -445,7 +469,9 @@ class AnimRig implements ModelRig {
       // A swing turns and bends the chest into the blow.
       const lean = (this.walkLean?.lean ?? 0) * wGait + rad(drive.reduce((sum, d) => sum + d.lean * d.w, 0));
       // The left arm coming forward brings the left shoulder with it: a turn to the right.
-      const twist = -rad(gaitArm(-1)?.twist ?? 0) * stride * wGait + rad(drive.reduce((sum, d) => sum + d.twist * d.w, 0));
+      // The hips took part of a swing's twist already (footwork).
+      const swingTwist = drive.reduce((sum, d) => sum + d.twist * d.w * (d.swing && body.hips && body.stance ? 1 - HIP_TWIST_SHARE : 1), 0);
+      const twist = -rad(gaitArm(-1)?.twist ?? 0) * stride * wGait + rad(swingTwist);
       if (lean !== 0 || twist !== 0) {
         this.save(chest);
         AnimRig.turnInWorld(chest, AnimRig.bodyTurn(1, 0, 0, lean).multiply(AnimRig.bodyTurn(0, 1, 0, twist)));
@@ -506,6 +532,21 @@ class AnimRig implements ModelRig {
         mix.edge.addScaledVector(d.edge, d.w / sum);
       }
       this.driveWeapon(mix, wDrive);
+      // The off-hand (a shield, a free fist) keeps out of the blade's way and balances the blow.
+      const off = swings.find((d) => d.off);
+      const armL = body.arms.find((a) => a.side > 0);
+      if (off?.off && armL && !this.style?.twoHanded) {
+        const shoulder = AnimRig.worldPos(armL.upper);
+        const elbowAt = AnimRig.worldPos(armL.elbow);
+        const length = elbowAt.distanceTo(shoulder) + AnimRig.worldPos(armL.hand).distanceTo(elbowAt);
+        const target = shoulder.clone().add(off.off.clone().applyQuaternion(AnimRig.bodyQ).multiplyScalar(length));
+        const handQ = AnimRig.worldQ(armL.hand);
+        target.lerp(AnimRig.worldPos(armL.hand), 1 - wSwing);
+        const pole = shoulder.clone().add(new THREE.Vector3(1, -0.6, -0.25).applyQuaternion(AnimRig.bodyQ).multiplyScalar(length));
+        this.reach(armL, target, pole);
+        // The shield keeps facing the way it faced in the guard.
+        AnimRig.setWorld(armL.hand, handQ);
+      }
     }
     const two = this.style?.twoHanded;
     if (two && w2h > 0) {
@@ -513,6 +554,58 @@ class AnimRig implements ModelRig {
       const at = pole ? AnimRig.worldPos(pole.upper).add(new THREE.Vector3(1, -0.6, -0.25).applyQuaternion(AnimRig.bodyQ)) : undefined;
       this.gripTwoHanded(w2h, two.leftAt, at);
     } else if (w2h > 0) this.gripTwoHanded(w2h);
+  }
+
+  /** Each foot's slide speed in the swing now (leg lengths a second), for lifting it as it steps. */
+  private stepSpeed: [number, number] = [0, 0];
+
+  /**
+   * Step and brace into a swing: the hips shift and drop where the swing's
+   * keys put them and turn with part of its twist, and each foot stays planted
+   * where the clip set it down, or slides forward by the key's step, lifting
+   * as it moves. The legs reach for their feet with a two-bone solve, the knees
+   * bending forward, so dropping the hips bends the knees and a step lengthens
+   * the stance.
+   */
+  private footwork(pose: { hips: THREE.Vector3; feet: [number, number]; twist: number }, w: number): void {
+    const body = this.body;
+    const hips = body?.hips;
+    const legs = body?.stance;
+    if (!hips || !legs || w <= 0) return;
+    const toWorld = (v: THREE.Vector3) => v.clone().applyQuaternion(AnimRig.bodyQ);
+    const legLength = (leg: (typeof legs)[number]) => {
+      const knee = AnimRig.worldPos(leg.elbow);
+      return AnimRig.worldPos(leg.upper).distanceTo(knee) + knee.distanceTo(AnimRig.worldPos(leg.hand));
+    };
+    const unit = legLength(legs[0]!);
+    // Where the clip planted the feet, and how they were turned.
+    const planted = legs.map((leg) => ({ at: AnimRig.worldPos(leg.hand), q: AnimRig.worldQ(leg.hand) }));
+
+    if (!this.savedPos.has(hips)) this.savedPos.set(hips, hips.position.clone());
+    this.save(hips);
+    const shift = toWorld(pose.hips).multiplyScalar(unit * w);
+    const parent = hips.parent;
+    if (parent) {
+      const to = parent.worldToLocal(AnimRig.worldPos(hips).add(shift));
+      hips.position.copy(to);
+    }
+    hips.updateWorldMatrix(false, true);
+    const turn = THREE.MathUtils.degToRad(pose.twist * HIP_TWIST_SHARE) * w;
+    if (turn !== 0) AnimRig.turnInWorld(hips, AnimRig.bodyTurn(0, 1, 0, turn));
+
+    const forward = toWorld(new THREE.Vector3(0, 0, 1));
+    const up = toWorld(new THREE.Vector3(0, 1, 0));
+    legs.forEach((leg, i) => {
+      const step = pose.feet[i]! * w;
+      const target = planted[i]!.at.clone().addScaledVector(forward, step * unit).addScaledVector(up, Math.min(0.08, this.stepSpeed[i]! * STEP_LIFT) * unit * w);
+      // The knee bends forward, out over the toes.
+      const pole = AnimRig.worldPos(leg.elbow).addScaledVector(forward, unit);
+      this.save(leg.upper);
+      this.save(leg.elbow);
+      this.save(leg.hand);
+      this.reach(leg, target, pole);
+      AnimRig.setWorld(leg.hand, planted[i]!.q);
+    });
   }
 
   /** The swing in progress, and the attack it faded out of. */
@@ -523,8 +616,8 @@ class AnimRig implements ModelRig {
    * swing for the attack clip playing (fading out over SWING_FADE once another
    * clip takes over), and a two-hander's stance while standing or on the move.
    */
-  private weaponDrive(now: number, wGait: number): { hand: THREE.Vector3; point: THREE.Vector3; edge: THREE.Vector3; twist: number; lean: number; w: number }[] {
-    const out: { hand: THREE.Vector3; point: THREE.Vector3; edge: THREE.Vector3; twist: number; lean: number; w: number }[] = [];
+  private weaponDrive(now: number, wGait: number): WeaponDrive[] {
+    const out: WeaponDrive[] = [];
     const style = this.style;
     if (!style || !this.attached.r) return out;
     const cur = this.current;
@@ -537,14 +630,19 @@ class AnimRig implements ModelRig {
       if (w <= 0) this.swingNow = null;
       else {
         const s = sampleSwing(playing.swing, playing.action.time);
-        out.push({ ...s, edge: edgeAt(playing.swing, playing.action.time), w: Math.min(1, w) });
+        out.push({ ...s, edge: edgeAt(playing.swing, playing.action.time), w: Math.min(1, w), swing: true });
+        this.stepSpeed = [0, 1].map((i) => {
+          const ahead = sampleSwing(playing.swing, playing.action.time + 0.03).feet[i]!;
+          const behind = sampleSwing(playing.swing, playing.action.time - 0.03).feet[i]!;
+          return Math.abs(ahead - behind) / 0.06;
+        }) as [number, number];
       }
     }
     if (style.twoHanded && style.hold) {
       const w = Math.min(1, this.weightOf(this.idleName) + wGait) * (1 - Math.min(1, out[0]?.w ?? 0));
       if (w > 0) {
         const hold: Swing = [style.hold];
-        out.push({ ...sampleSwing(hold, 0), edge: edgeAt(hold, 0), w });
+        out.push({ ...sampleSwing(hold, 0), edge: edgeAt(hold, 0), w, swing: false });
       }
     }
     return out;
@@ -629,7 +727,7 @@ class AnimRig implements ModelRig {
    * elbow toward `pole`: the upper arm and forearm each swing the shortest way
    * onto the solved line, keeping the twist they had.
    */
-  private reach(arm: PosedArm, wristTarget: THREE.Vector3, pole: THREE.Vector3): void {
+  private reach(arm: { upper: THREE.Object3D; elbow: THREE.Object3D; hand: THREE.Object3D }, wristTarget: THREE.Vector3, pole: THREE.Vector3): void {
     const shoulder = AnimRig.worldPos(arm.upper);
     const elbowAt = AnimRig.worldPos(arm.elbow);
     const wrist = AnimRig.worldPos(arm.hand);
@@ -701,6 +799,8 @@ class AnimRig implements ModelRig {
   private restorePose(): void {
     for (const [bone, q] of this.saved) bone.quaternion.copy(q);
     this.saved.clear();
+    for (const [bone, p] of this.savedPos) bone.position.copy(p);
+    this.savedPos.clear();
   }
 
   /**

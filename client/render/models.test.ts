@@ -105,7 +105,7 @@ function fakeHeroAssets(): GameAssets {
   const character = new THREE.Object3D();
   character.name = "Warrior_Male_01";
   const bones: Record<string, THREE.Bone> = {};
-  const names = ["Root", "Hips", "Spine_02", "Head", "Shoulder_L", "Shoulder_R", "Elbow_L", "Elbow_R", "Hand_L", "Hand_R", "UpperLeg_L", "UpperLeg_R", "LowerLeg_L", "LowerLeg_R"];
+  const names = ["Root", "Hips", "Spine_02", "Head", "Shoulder_L", "Shoulder_R", "Elbow_L", "Elbow_R", "Hand_L", "Hand_R", "UpperLeg_L", "UpperLeg_R", "LowerLeg_L", "LowerLeg_R", "Ankle_L", "Ankle_R"];
   for (const name of names) {
     bones[name] = new THREE.Bone();
     bones[name]!.name = `${name}_3`;
@@ -121,6 +121,10 @@ function fakeHeroAssets(): GameAssets {
   bones.UpperLeg_R!.add(bones.LowerLeg_R!);
   bones.LowerLeg_L!.position.y = -0.42;
   bones.LowerLeg_R!.position.y = -0.42;
+  bones.LowerLeg_L!.add(bones.Ankle_L!);
+  bones.LowerLeg_R!.add(bones.Ankle_R!);
+  bones.Ankle_L!.position.y = -0.4;
+  bones.Ankle_R!.position.y = -0.4;
   bones.Spine_02!.add(bones.Head!, bones.Shoulder_L!, bones.Shoulder_R!);
   bones.Head!.position.y = 0.3;
   bones.Shoulder_L!.position.set(0.2, 0.2, 0);
@@ -362,6 +366,24 @@ describe("Synty hero", () => {
     const off = palmL.clone().sub(origin).sub(axis.clone().multiplyScalar(along)).length();
     expect(off).toBeLessThan(0.05);
     expect(along).toBeLessThan(-0.1);
+  });
+
+  test("steps into a sword cut, the hips dropping, the right foot planted, the shield out of the blade's way", () => {
+    const { hero, settle, at } = poseHero(["1H_Melee_Attack_Slice_Diagonal"]);
+    hero.setEquipment({ ...BARE, weapon: gearItem("rusted_blade"), shield: gearItem("plank_buckler") });
+    settle(0);
+    const before = { hips: at("Hips"), left: at("Ankle_L"), right: at("Ankle_R") };
+    hero.oneShot("attackDiagonal1h", { hold: true });
+    // Into the follow-through: the blow has landed and the cut is carried across.
+    let now = 0;
+    for (let t = 0; t < 9; t++) hero.animate((now += 50) + 10_000, 0, 0);
+    hero.group.updateMatrixWorld(true);
+    const forward = new THREE.Vector3(0, 0, 1).applyQuaternion(hero.group.getWorldQuaternion(new THREE.Quaternion()));
+    expect(at("Hips").y).toBeLessThan(before.hips.y - 0.03);
+    expect(at("Ankle_L").sub(before.left).dot(forward)).toBeGreaterThan(0.1);
+    expect(at("Ankle_R").distanceTo(before.right)).toBeLessThan(0.01);
+    // The left fist has gone out to the side, away from the right.
+    expect(at("Hand_L").distanceTo(at("Hand_R"))).toBeGreaterThan(0.4);
   });
 
   test("says which kit is missing instead of drawing nothing", () => {

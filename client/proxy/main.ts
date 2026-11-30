@@ -117,12 +117,29 @@ interface StripOpts {
   centre?: number;
   /** Hold and swing by the weapon's kind (false: as the clips had it, before the styles). */
   styled?: boolean;
+  /** A round shield on the left fist. */
+  shield?: boolean;
+}
+
+/** A round wooden shield, its face across the back of the hand (the hand's -Y, away from the palm). */
+function shieldModel(): THREE.Object3D {
+  const wood = new THREE.MeshStandardMaterial({ color: 0x8a4a2a, roughness: 0.8, flatShading: true });
+  const iron = new THREE.MeshStandardMaterial({ color: 0xb0b8c0, roughness: 0.4, flatShading: true });
+  const g = new THREE.Group();
+  const disc = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.3, 0.03, 12), wood);
+  disc.position.y = -0.06;
+  const boss = new THREE.Mesh(new THREE.SphereGeometry(0.06, 8, 4, 0, Math.PI * 2, 0, Math.PI / 2), iron);
+  boss.rotation.x = Math.PI;
+  boss.position.y = -0.075;
+  g.add(disc, boss);
+  g.position.x = 0.06;
+  return g;
 }
 
 const placed: THREE.Object3D[] = [];
 
 function strip(opts: StripOpts): void {
-  const { gait = "idle", clip, weapon = "none", view = "game", frames = 8, span = 1, from = 0.5, width = 1760, height = 420, zoom = 1.25, centre = 0.8, styled = true } = opts;
+  const { gait = "idle", clip, weapon = "none", view = "game", frames = 8, span = 1, from = 0.5, width = 1760, height = 420, zoom = 1.25, centre = 0.8, styled = true, shield = false } = opts;
   for (const o of placed) o.removeFromParent();
   placed.length = 0;
   const camDir = {
@@ -151,6 +168,7 @@ function strip(opts: StripOpts): void {
       }
       rig.setWeaponStyle(style);
     }
+    if (shield) fig.bones.get("Hand_L")!.add(shieldModel());
     const holder = new THREE.Group();
     holder.add(fig.group);
     // Hero scale as in the game.
@@ -183,5 +201,50 @@ function strip(opts: StripOpts): void {
   renderer.render(scene, cam);
 }
 
-(window as unknown as { __proxy: unknown }).__proxy = { strip, clips: clips.map((c) => c.name) };
+/**
+ * How close a one-handed swing's blade comes to the shield, through the swing:
+ * per sixtieth of a second, the nearest blade vertex to the shield's face disc
+ * (0 where they cross), so a swing that cuts through its own shield shows up.
+ */
+function clearance(opts: { clip: ClipId; weapon?: Weapon; seconds?: number }): { t: number; gap: number }[] {
+  const { clip, weapon = "sword", seconds = 1 } = opts;
+  const fig = buildFigure();
+  const mixer = new THREE.AnimationMixer(fig.group);
+  const actions = new Map(clips.map((c) => [c.name, mixer.clipAction(c)]));
+  const rig = makeAnimRig({ group: fig.group, mixer, actions, handSlotR: fig.bones.get("Hand_R")!, handSlotL: fig.bones.get("Hand_L")! }, SYNTY_HUMAN_RIG, "idle", "run");
+  const w = weaponModel(weapon);
+  rig.attach("r", w);
+  rig.setWeaponStyle(WEAPON_STYLES[WEAPONS[weapon].kind]);
+  const shield = shieldModel();
+  fig.bones.get("Hand_L")!.add(shield);
+  fig.group.scale.setScalar((2.17 * 0.72) / 1.8);
+  const disc = shield.children[0]!;
+  const out: { t: number; gap: number }[] = [];
+  const dt = 1000 / 60;
+  clock = 0;
+  for (; clock < 1000; clock += dt) rig.animate(clock, 0, 0);
+  rig.oneShot(clip);
+  const start = clock;
+  for (; clock < start + seconds * 1000; clock += dt) {
+    rig.animate(clock, 0, 0);
+    fig.group.updateMatrixWorld(true);
+    const toDisc = disc.matrixWorld.clone().invert();
+    const scale = disc.getWorldScale(new THREE.Vector3()).x;
+    let gap = Infinity;
+    w.traverse((o) => {
+      if (!(o instanceof THREE.Mesh)) return;
+      const pos = o.geometry.getAttribute("position");
+      const v = new THREE.Vector3();
+      for (let i = 0; i < pos.count; i++) {
+        v.fromBufferAttribute(pos, i).applyMatrix4(o.matrixWorld).applyMatrix4(toDisc);
+        const radial = Math.max(0, Math.hypot(v.x, v.z) - 0.3);
+        gap = Math.min(gap, Math.hypot(radial, Math.max(0, Math.abs(v.y) - 0.015)) * scale);
+      }
+    });
+    out.push({ t: +((clock - start) / 1000).toFixed(3), gap: +gap.toFixed(3) });
+  }
+  return out;
+}
+
+(window as unknown as { __proxy: unknown }).__proxy = { strip, clearance, clips: clips.map((c) => c.name) };
 document.title = "proxy ready";

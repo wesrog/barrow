@@ -72,6 +72,28 @@ describe("weapon styles", () => {
     }
   });
 
+  test("one-handed swings place the off-hand all the way through; two-handers leave it on the haft", () => {
+    for (const style of Object.values(WEAPON_STYLES)) {
+      for (const id of styleSwings(style)) {
+        for (const key of style.swings[id]!) expect(key.off === undefined).toBe(style.twoHanded !== undefined);
+      }
+    }
+  });
+
+  test("every swing steps into the blow with the hips dropped, and settles back to the clip's stance", () => {
+    for (const style of Object.values(WEAPON_STYLES)) {
+      for (const id of styleSwings(style)) {
+        const swing = style.swings[id]!;
+        const hit = sampleSwing(swing, swing[strikeKey(swing)]!.t);
+        expect(Math.max(...hit.feet)).toBeGreaterThan(0.1);
+        expect(hit.hips.y).toBeLessThan(-0.05);
+        const end = sampleSwing(swing, swing[swing.length - 1]!.t);
+        expect(end.hips.length()).toBe(0);
+        expect(end.feet).toEqual([0, 0]);
+      }
+    }
+  });
+
   test("the tip is moving fast as it strikes, faster than anywhere in the wind-up", () => {
     for (const style of Object.values(WEAPON_STYLES)) {
       for (const id of styleSwings(style)) {

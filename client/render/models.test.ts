@@ -368,7 +368,7 @@ describe("Synty hero", () => {
     expect(along).toBeLessThan(-0.1);
   });
 
-  test("steps into a sword cut, the hips dropping, the right foot planted, the shield out of the blade's way", () => {
+  test("steps into a sword cut, the hips dropping, the left foot out ahead, the shield out of the blade's way", () => {
     const { hero, settle, at } = poseHero(["1H_Melee_Attack_Slice_Diagonal"]);
     hero.setEquipment({ ...BARE, weapon: gearItem("rusted_blade"), shield: gearItem("plank_buckler") });
     settle(0);
@@ -380,10 +380,23 @@ describe("Synty hero", () => {
     hero.group.updateMatrixWorld(true);
     const forward = new THREE.Vector3(0, 0, 1).applyQuaternion(hero.group.getWorldQuaternion(new THREE.Quaternion()));
     expect(at("Hips").y).toBeLessThan(before.hips.y - 0.03);
+    // A long stance: the left foot stepped well out ahead of the right, both still on the ground.
+    expect(at("Ankle_L").sub(at("Ankle_R")).dot(forward)).toBeGreaterThan(0.25);
     expect(at("Ankle_L").sub(before.left).dot(forward)).toBeGreaterThan(0.1);
-    expect(at("Ankle_R").distanceTo(before.right)).toBeLessThan(0.01);
+    expect(Math.abs(at("Ankle_R").y - before.right.y)).toBeLessThan(0.01);
     // The left fist has gone out to the side, away from the right.
     expect(at("Hand_L").distanceTo(at("Hand_R"))).toBeGreaterThan(0.4);
+  });
+
+  test("an attack that starts while still easing out of a step plays through its blow", () => {
+    const { hero, settle } = poseHero(["1H_Melee_Attack_Slice_Diagonal", "1H_Melee_Attack_Slice_Horizontal", "1H_Melee_Attack_Stab"]);
+    hero.setEquipment({ ...BARE, weapon: gearItem("rusted_blade") });
+    settle(0);
+    const clip = hero.attackClip();
+    hero.oneShot(clip, { timeScale: 1.6 });
+    const t0 = performance.now();
+    hero.animate(t0 + 16, 0, 3);
+    expect(hero.currentClip()).toContain("1H_Melee_Attack");
   });
 
   test("says which kit is missing instead of drawing nothing", () => {

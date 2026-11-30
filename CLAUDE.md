@@ -124,11 +124,14 @@ HUD. The renderer reads sim state; it never reaches into sim internals to mutate
   it, and the edge faces the tip's travel. The rig reaches the arms to the fist (`driveWeapon`), a
   styled two-hander is slid to be held near its butt (`slideGripToButt`) with the left fist at the
   style's `leftAt` on the haft, and the hero's `attackClip` draws from the style's swings. The clip
-  still plays under it for legs and hips. Keys also move the body around the weapon: `off` puts a one-handed
+  still plays under it for the head and spine. Keys also move the body around the weapon: `off` puts a one-handed
   fighter's shield or free fist (from the left shoulder, arm lengths) out of the blade's path,
   `hips` shifts and drops the hips (leg lengths) and `feet` steps each foot forward; the rig's
-  `footwork` keeps the feet planted where the clip set them (plus the step) with a two-bone leg
-  reach, and the hips take `HIP_TWIST_SHARE` of the chest's twist. Check them with the proxy strip
+  `footwork` replaces the attack clip's legs with its own: a fighting stance off the bind pose
+  (`SWING_STANCE`, the left foot ahead and the hips let down) plus the keys' step, the feet reached
+  with a two-bone leg solve, and the hips take `HIP_TWIST_SHARE` of the chest's twist. Moving can't
+  cancel an attack before its blow lands (`cancelFrom`): the hero is often still easing out of a
+  step when the swing arrives. Check them with the proxy strip
   (`styled: false` shows the clip's own arms, `shield: true` adds a round shield) and
   `window.__proxy.clearance({ clip, weapon })`, which lists the blade's distance from the shield
   through a swing (0 where they cross). `rigSpec.ts` is the seam between the scene and any model set: the scene asks rigs for

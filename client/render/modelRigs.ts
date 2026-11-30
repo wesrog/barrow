@@ -24,7 +24,7 @@ import {
   type RigSpec,
 } from "./rigSpec";
 import { makeMonsterRig as makeProceduralRig, type Rig } from "./rigs";
-import { edgeAt, sampleSwing, styleSwings, WEAPON_STYLES, type Swing, type SwingKey, type SwingPose, type WeaponKind, type WeaponStyle } from "./swings";
+import { CONTACT, edgeAt, sampleSwing, styleSwings, WEAPON_STYLES, type Swing, type SwingKey, type SwingPose, type WeaponKind, type WeaponStyle } from "./swings";
 import { aimArm, BREATH_PERIOD, haftReach, orientBone, solveElbow, strideFromThighs, type ArmAim, type ArmPose } from "./armPose";
 
 /**
@@ -113,6 +113,9 @@ interface PosedBody {
   /** The hips, and each leg's thigh, shin and ankle (left, right), for stepping into a swing. */
   hips: THREE.Object3D | null;
   stance: { upper: THREE.Object3D; elbow: THREE.Object3D; hand: THREE.Object3D }[] | null;
+  /** The bind pose's hips and feet in the character group's frame (places local to it, turns
+   * relative to it), and a leg's length there: the stance a swing stands its own legs on. */
+  bind: { hipsAt: THREE.Vector3; hipsQ: THREE.Quaternion; feet: { at: THREE.Vector3; q: THREE.Quaternion }[]; leg: number } | null;
 }
 
 /** What drives the held weapon and the body around it for a frame: a swing's pose, or the stance. */
@@ -122,6 +125,13 @@ type WeaponDrive = SwingPose & { edge: THREE.Vector3; w: number; swing: boolean 
 const HIP_TWIST_SHARE = 0.4;
 /** How high a stepping foot lifts, in leg lengths, per leg length a second it slides. */
 const STEP_LIFT = 0.06;
+/**
+ * The fighting stance a swing stands on, from the bind pose (feet under the
+ * hips), in leg lengths in the body's frame: the left foot a little ahead and
+ * the right behind, both a touch wider, and the hips let down so the knees are
+ * soft rather than locked.
+ */
+const SWING_STANCE = { feet: [new THREE.Vector3(0.05, 0, 0.13), new THREE.Vector3(-0.05, 0, -0.11)], hipsDown: 0.05 };
 
 /** Most the haft turns off the right fist's grip to lie toward the left palm (radians). */
 const HAFT_TURN = THREE.MathUtils.degToRad(40);
@@ -196,10 +206,11 @@ class AnimRig implements ModelRig {
   private lastPick: ClipId | null = null;
 
   pick(pool: readonly ClipId[]): ClipId {
-    const fresh = pool.length > 1 ? pool.filter((c) => c !== this.lastPick) : pool;
-    // Prefer swings this rig can actually play; a missing one would stand still.
-    const playable = fresh.filter((c) => this.clipName(c));
-    const from = playable.length > 0 ? playable : fresh;
+    // Only swings this rig can actually play (a missing one would stand still), then a fresh one if any.
+    const playable = pool.filter((c) => this.clipName(c));
+    const can = playable.length > 0 ? playable : pool;
+    const fresh = can.length > 1 ? can.filter((c) => c !== this.lastPick) : can;
+    const from = fresh.length > 0 ? fresh : can;
     const clip = from[Math.floor(Math.random() * from.length)]!;
     this.lastPick = clip;
     return clip;
@@ -243,6 +254,8 @@ class AnimRig implements ModelRig {
   }
 
   private moveCancels = true;
+  /** When moving may first cancel the one-shot (performance.now ms): not before an attack's blow lands. */
+  private cancelFrom = 0;
 
   oneShot(clip: ClipId, opts: { hold?: boolean; timeScale?: number; cancelOnMove?: boolean; startAt?: number; endAt?: number } = {}): void {
     const name = this.clipName(clip);
@@ -259,6 +272,9 @@ class AnimRig implements ModelRig {
     action.time = start;
     const end = opts.endAt !== undefined ? Math.min(opts.endAt, action.getClip().duration) : action.getClip().duration * 0.85;
     this.oneShotUntil = opts.hold ? Number.POSITIVE_INFINITY : performance.now() + (Math.max(0, end - start) / action.timeScale) * 1000;
+    // The hero is often still easing out of a step when the swing arrives; a cancel then would
+    // drop the swing in its first frames, leaving only its sound.
+    this.cancelFrom = performance.now() + ((CONTACT + 0.12) / action.timeScale) * 1000;
   }
 
   release(): void {
@@ -278,7 +294,7 @@ class AnimRig implements ModelRig {
     const dt = this.lastNow === null ? 1 / 60 : Math.min(0.1, (now - this.lastNow) / 1000);
     this.lastNow = now;
     // Running cancels an attack pose — feet beat frozen swings.
-    if (this.oneShotUntil > 0 && this.oneShotUntil !== Number.POSITIVE_INFINITY && this.moveCancels && speed > 1.0) {
+    if (this.oneShotUntil > 0 && this.oneShotUntil !== Number.POSITIVE_INFINITY && this.moveCancels && speed > 1.0 && now >= this.cancelFrom) {
       this.oneShotUntil = 0;
     }
     // Walking or running lowers a held stance; so does waiting it out.
@@ -383,6 +399,21 @@ class AnimRig implements ModelRig {
       legs: legs.every(([t, s]) => t && s) ? (legs as [THREE.Object3D, THREE.Object3D][]) : null,
       hips: this.bone("hips"),
       stance: stance.every((l) => l) ? (stance as { upper: THREE.Object3D; elbow: THREE.Object3D; hand: THREE.Object3D }[]) : null,
+      bind: this.measureStance(stance, groupQ),
+    };
+  }
+
+  private measureStance(legs: ({ upper: THREE.Object3D; elbow: THREE.Object3D; hand: THREE.Object3D } | null)[], groupQ: THREE.Quaternion): PosedBody["bind"] {
+    const hips = this.bone("hips");
+    if (!hips || !legs.every((l) => l)) return null;
+    const toGroupQ = (o: THREE.Object3D) => groupQ.clone().invert().multiply(AnimRig.worldQ(o));
+    const local = (o: THREE.Object3D) => this.group.worldToLocal(AnimRig.worldPos(o));
+    const leg = legs[0]!;
+    return {
+      hipsAt: local(hips),
+      hipsQ: toGroupQ(hips),
+      feet: legs.map((l) => ({ at: local(l!.hand), q: toGroupQ(l!.hand) })),
+      leg: local(leg.upper).distanceTo(local(leg.elbow)) + local(leg.elbow).distanceTo(local(leg.hand)),
     };
   }
 
@@ -437,7 +468,8 @@ class AnimRig implements ModelRig {
     if (!body) return;
     const wGait = this.weightOf(this.walkName);
     const wIdle = this.idleName === this.plainIdle && this.arms.idle ? this.weightOf(this.plainIdle) : 0;
-    const wGuard = this.arms.guard && !this.twoHand ? this.swingWeight("1H_Melee") : 0;
+    // A styled one-hander's swings place the off-hand themselves.
+    const wGuard = this.arms.guard && !this.twoHand && !this.style ? this.swingWeight("1H_Melee") : 0;
     const drive = this.weaponDrive(now, wGait);
     const wDrive = Math.min(1, drive.reduce((sum, d) => sum + d.w, 0));
     // A styled two-hander is held in both fists whenever its stance or a swing drives it.
@@ -560,51 +592,50 @@ class AnimRig implements ModelRig {
   private stepSpeed: [number, number] = [0, 0];
 
   /**
-   * Step and brace into a swing: the hips shift and drop where the swing's
-   * keys put them and turn with part of its twist, and each foot stays planted
-   * where the clip set it down, or slides forward by the key's step, lifting
-   * as it moves. The legs reach for their feet with a two-bone solve, the knees
-   * bending forward, so dropping the hips bends the knees and a step lengthens
-   * the stance.
+   * Stand the legs under a swing. The attack clips' legs were made for a chibi
+   * and for their own arm motion, so under a styled swing they are replaced:
+   * the hips stand where the bind pose has them, let down into SWING_STANCE,
+   * then shift and drop where the swing's keys put them and turn with part of
+   * its twist; each foot stands in the stance, steps forward by the key's step
+   * and lifts as it moves. The legs reach for their feet with a two-bone solve,
+   * the knees bending forward. Blended over the clip by `w`, so the stance
+   * comes in and goes out with the swing.
    */
   private footwork(pose: { hips: THREE.Vector3; feet: [number, number]; twist: number }, w: number): void {
     const body = this.body;
     const hips = body?.hips;
     const legs = body?.stance;
-    if (!hips || !legs || w <= 0) return;
-    const toWorld = (v: THREE.Vector3) => v.clone().applyQuaternion(AnimRig.bodyQ);
-    const legLength = (leg: (typeof legs)[number]) => {
-      const knee = AnimRig.worldPos(leg.elbow);
-      return AnimRig.worldPos(leg.upper).distanceTo(knee) + knee.distanceTo(AnimRig.worldPos(leg.hand));
-    };
-    const unit = legLength(legs[0]!);
-    // Where the clip planted the feet, and how they were turned.
-    const planted = legs.map((leg) => ({ at: AnimRig.worldPos(leg.hand), q: AnimRig.worldQ(leg.hand) }));
+    const bind = body?.bind;
+    if (!hips || !legs || !bind || w <= 0) return;
+    const group = this.group;
+    const groupQ = AnimRig.worldQ(group);
+    const unit = bind.leg;
+    const inGroup = (v: THREE.Vector3) => group.localToWorld(v.clone());
+    // Where the clip has the feet now, to blend from.
+    const clipFeet = legs.map((leg) => ({ at: AnimRig.worldPos(leg.hand), q: AnimRig.worldQ(leg.hand) }));
 
     if (!this.savedPos.has(hips)) this.savedPos.set(hips, hips.position.clone());
     this.save(hips);
-    const shift = toWorld(pose.hips).multiplyScalar(unit * w);
-    const parent = hips.parent;
-    if (parent) {
-      const to = parent.worldToLocal(AnimRig.worldPos(hips).add(shift));
-      hips.position.copy(to);
-    }
-    hips.updateWorldMatrix(false, true);
-    const turn = THREE.MathUtils.degToRad(pose.twist * HIP_TWIST_SHARE) * w;
-    if (turn !== 0) AnimRig.turnInWorld(hips, AnimRig.bodyTurn(0, 1, 0, turn));
+    const hipsAt = bind.hipsAt.clone().add(new THREE.Vector3(0, -SWING_STANCE.hipsDown, 0).add(pose.hips).multiplyScalar(unit));
+    const hipsWorld = AnimRig.worldPos(hips).lerp(inGroup(hipsAt), w);
+    if (hips.parent) hips.position.copy(hips.parent.worldToLocal(hipsWorld));
+    const turn = THREE.MathUtils.degToRad(pose.twist * HIP_TWIST_SHARE);
+    const hipsQ = groupQ.clone().multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), turn)).multiply(bind.hipsQ);
+    AnimRig.setWorld(hips, AnimRig.worldQ(hips).slerp(hipsQ, w));
 
-    const forward = toWorld(new THREE.Vector3(0, 0, 1));
-    const up = toWorld(new THREE.Vector3(0, 1, 0));
+    const forward = new THREE.Vector3(0, 0, 1).applyQuaternion(groupQ);
     legs.forEach((leg, i) => {
-      const step = pose.feet[i]! * w;
-      const target = planted[i]!.at.clone().addScaledVector(forward, step * unit).addScaledVector(up, Math.min(0.08, this.stepSpeed[i]! * STEP_LIFT) * unit * w);
+      const lift = Math.min(0.08, this.stepSpeed[i]! * STEP_LIFT);
+      const foot = bind.feet[i]!.at.clone().add(SWING_STANCE.feet[i]!.clone().add(new THREE.Vector3(0, lift, pose.feet[i]!)).multiplyScalar(unit));
+      const target = clipFeet[i]!.at.lerp(inGroup(foot), w);
+      const footQ = clipFeet[i]!.q.slerp(groupQ.clone().multiply(bind.feet[i]!.q), w);
       // The knee bends forward, out over the toes.
       const pole = AnimRig.worldPos(leg.elbow).addScaledVector(forward, unit);
       this.save(leg.upper);
       this.save(leg.elbow);
       this.save(leg.hand);
       this.reach(leg, target, pole);
-      AnimRig.setWorld(leg.hand, planted[i]!.q);
+      AnimRig.setWorld(leg.hand, footQ);
     });
   }
 

@@ -104,18 +104,36 @@ function fakeHeroAssets(): GameAssets {
   const character = new THREE.Object3D();
   character.name = "Warrior_Male_01";
   const bones: Record<string, THREE.Bone> = {};
-  for (const name of ["Root", "Hips", "Spine_02", "Head", "Shoulder_L", "Shoulder_R", "LowerLeg_L", "LowerLeg_R", "Hand_L", "Hand_R"]) {
+  const names = ["Root", "Hips", "Spine_02", "Head", "Shoulder_L", "Shoulder_R", "Elbow_L", "Elbow_R", "Hand_L", "Hand_R", "UpperLeg_L", "UpperLeg_R", "LowerLeg_L", "LowerLeg_R"];
+  for (const name of names) {
     bones[name] = new THREE.Bone();
     bones[name]!.name = `${name}_3`;
   }
   bones.Root!.add(bones.Hips!);
-  // A rest pose with height, so the chest frame is not the identity.
+  // A T-pose with height, so the chest frame is not the identity: arms out along X, legs down.
   bones.Hips!.position.y = 0.9;
   bones.Spine_02!.position.y = 0.3;
-  bones.Hips!.add(bones.Spine_02!, bones.LowerLeg_L!, bones.LowerLeg_R!);
+  bones.Hips!.add(bones.Spine_02!, bones.UpperLeg_L!, bones.UpperLeg_R!);
+  bones.UpperLeg_L!.position.set(0.1, -0.05, 0);
+  bones.UpperLeg_R!.position.set(-0.1, -0.05, 0);
+  bones.UpperLeg_L!.add(bones.LowerLeg_L!);
+  bones.UpperLeg_R!.add(bones.LowerLeg_R!);
+  bones.LowerLeg_L!.position.y = -0.42;
+  bones.LowerLeg_R!.position.y = -0.42;
   bones.Spine_02!.add(bones.Head!, bones.Shoulder_L!, bones.Shoulder_R!);
-  bones.Shoulder_L!.add(bones.Hand_L!);
-  bones.Shoulder_R!.add(bones.Hand_R!);
+  bones.Head!.position.y = 0.3;
+  bones.Shoulder_L!.position.set(0.2, 0.2, 0);
+  bones.Shoulder_R!.position.set(-0.2, 0.2, 0);
+  bones.Shoulder_L!.add(bones.Elbow_L!);
+  bones.Shoulder_R!.add(bones.Elbow_R!);
+  bones.Elbow_L!.position.x = 0.28;
+  bones.Elbow_R!.position.x = -0.28;
+  bones.Elbow_L!.add(bones.Hand_L!);
+  bones.Elbow_R!.add(bones.Hand_R!);
+  bones.Hand_L!.position.x = 0.26;
+  bones.Hand_R!.position.x = -0.26;
+  // Synty's right hand frame: fingers along -X, index finger at -Z (a half turn about X).
+  bones.Hand_R!.quaternion.setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI);
   const mesh = new THREE.SkinnedMesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
   mesh.add(bones.Root!);
   mesh.bind(new THREE.Skeleton(Object.values(bones)));
@@ -123,9 +141,11 @@ function fakeHeroAssets(): GameAssets {
   const characters = new THREE.Group();
   characters.add(character);
 
-  const clips = Object.keys(bones).map(
-    (name) => new THREE.QuaternionKeyframeTrack(`${name}.quaternion`, [0, 1], [0, 0, 0, 1, 0, 0, 0, 1]),
-  );
+  // Clips that hold every bone at rest (keeping each bone's own rest rotation).
+  const clips = Object.entries(bones).map(([name, bone]) => {
+    const q = bone.quaternion.toArray();
+    return new THREE.QuaternionKeyframeTrack(`${name}.quaternion`, [0, 1], [...q, ...q]);
+  });
   const named = (name: string) => {
     const o = new THREE.Mesh(new THREE.BoxGeometry(0.1, 1, 0.1), new THREE.MeshStandardMaterial());
     o.name = name;
@@ -251,76 +271,95 @@ describe("Synty hero", () => {
     expect(hero.currentClip()).toBe("Idle");
   });
 
-  test("runs leaning in with the arms tucked, and stands straight again", () => {
+  /** The fake hero with KayKit-named clips that hold the T-pose, the run striding with its right thigh forward. */
+  function poseHero(extra: string[] = [], guard: THREE.KeyframeTrack[] = []) {
     const assets = fakeHeroAssets();
-    const tracks = ["Root", "Hips", "Head", "Shoulder_L", "Shoulder_R"].map((n) => new THREE.QuaternionKeyframeTrack(`${n}.quaternion`, [0, 1], [0, 0, 0, 1, 0, 0, 0, 1]));
+    const rest = assets.kits.goblin_clips!.animations[0]!.tracks;
+    const guarded = [...rest.filter((t) => !guard.some((g) => g.name === t.name)), ...guard];
+    const stride = (name: string, angle: number) => {
+      const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), angle).toArray();
+      return new THREE.QuaternionKeyframeTrack(`${name}.quaternion`, [0, 1], [...q, ...q]);
+    };
+    // A thigh turned -X swings forward (its foot toward +Z).
+    const run = [...rest.filter((t) => !t.name.startsWith("UpperLeg")), stride("UpperLeg_R", -0.5), stride("UpperLeg_L", 0.5)];
     assets.kits.goblin_kaykit_clips = {
       scene: new THREE.Group(),
-      animations: ["Idle", "Running_B"].map((name) => new THREE.AnimationClip(name, 1, tracks)),
+      animations: [
+        new THREE.AnimationClip("Idle", 1, rest),
+        ...extra.map((name) => new THREE.AnimationClip(name, 1, guarded)),
+        new THREE.AnimationClip("Running_B", 1, run),
+      ],
     } as unknown as GameAssets["kits"]["goblin_kaykit_clips"];
     const hero = makeHeroModelRig(assets, "warrior");
-    // Arms straight out to the sides, hands one unit past the shoulders.
-    const handL = hero.group.getObjectByName("Hand_L")!;
-    const handR = hero.group.getObjectByName("Hand_R")!;
-    hero.group.getObjectByName("Shoulder_L")!.position.x = 0.2;
-    hero.group.getObjectByName("Shoulder_R")!.position.x = -0.2;
-    handL.position.x = 1;
-    handR.position.x = -1;
-    hero.group.getObjectByName("Head")!.position.y = 0.5;
     let now = 1000;
-    const heights = (speed: number) => {
+    const settle = (speed: number) => {
       for (let t = 0; t < 20; t++) hero.animate((now += 50), 0, speed);
       hero.group.updateMatrixWorld(true);
-      const shoulder = hero.group.getObjectByName("Shoulder_L")!.getWorldPosition(new THREE.Vector3()).y;
-      return [handL.getWorldPosition(new THREE.Vector3()).y - shoulder, handR.getWorldPosition(new THREE.Vector3()).y - shoulder];
     };
-    const [runL, runR] = heights(4.5);
-    expect(hero.currentClip()).toBe("Running_B");
-    // Both hands drop the same way (22 degrees over a one-unit arm, at the hero's scale).
-    expect(runL).toBeLessThan(-0.2);
-    expect(runR).toBeCloseTo(runL);
-    // Many frames in, the turn has not piled up.
-    expect(heights(4.5)[0]).toBeCloseTo(runL);
-    // The chest leans into the stride, carrying the head out ahead of the hips; the head tips back up part way.
-    const hips = hero.group.getObjectByName("Hips")!.getWorldPosition(new THREE.Vector3());
-    expect(hero.group.getObjectByName("Head")!.getWorldPosition(new THREE.Vector3()).z).toBeGreaterThan(hips.z + 0.01);
-    const tilt = (name: string) => new THREE.Vector3(0, 1, 0).applyQuaternion(hero.group.getObjectByName(name)!.getWorldQuaternion(new THREE.Quaternion())).z;
-    expect(tilt("Spine_02")).toBeGreaterThan(0.2);
-    expect(tilt("Head")).toBeLessThan(tilt("Spine_02"));
-    // And the arms come a little forward of the shoulders rather than straight out.
-    const shoulderZ = hero.group.getObjectByName("Shoulder_L")!.getWorldPosition(new THREE.Vector3()).z;
-    expect(handL.getWorldPosition(new THREE.Vector3()).z).toBeGreaterThan(shoulderZ);
-    const [idleL] = heights(0);
-    expect(idleL).toBeCloseTo(0);
-    expect(tilt("Spine_02")).toBeCloseTo(0);
+    const at = (name: string) => hero.group.getObjectByName(name)!.getWorldPosition(new THREE.Vector3());
+    return { hero, settle, at };
+  }
+
+  test("stands with the arms hanging at the sides, not held out like the chibi clip's", () => {
+    const { settle, at } = poseHero();
+    settle(0);
+    for (const side of ["L", "R"]) {
+      const shoulder = at(`Shoulder_${side}`);
+      const hand = at(`Hand_${side}`);
+      const arm = 0.54 * at("Root").distanceTo(at("Hips")) / 0.9; // the arm's length at the hero's scale
+      // Well below the shoulder, barely out from it, the elbow soft so the hand is a touch forward.
+      expect(shoulder.y - hand.y).toBeGreaterThan(0.9 * arm);
+      expect(Math.abs(hand.x - shoulder.x)).toBeLessThan(0.2 * arm);
+      expect(hand.z).toBeGreaterThan(shoulder.z);
+    }
+    // Many frames in, nothing has piled up.
+    const before = at("Hand_L");
+    settle(0);
+    expect(at("Hand_L").distanceTo(before)).toBeLessThan(0.02);
   });
 
-  test("shortens a run's backswing: an elbow thrown behind the back comes partway forward", () => {
-    const assets = fakeHeroAssets();
-    const still = [0, 0, 0, 1, 0, 0, 0, 1];
-    // The left arm swung back and out: +X (its rest direction) turned 60 degrees toward -Z.
-    const back = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI / 3).toArray();
-    const tracks = [
-      ...["Root", "Hips", "Head", "Shoulder_R"].map((n) => new THREE.QuaternionKeyframeTrack(`${n}.quaternion`, [0, 1], still)),
-      new THREE.QuaternionKeyframeTrack("Shoulder_L.quaternion", [0, 1], [...back, ...back]),
-    ];
-    assets.kits.goblin_kaykit_clips = {
-      scene: new THREE.Group(),
-      animations: ["Idle", "Running_B"].map((name) => new THREE.AnimationClip(name, 1, tracks)),
-    } as unknown as GameAssets["kits"]["goblin_kaykit_clips"];
-    const hero = makeHeroModelRig(assets, "warrior");
-    hero.group.getObjectByName("Hand_L")!.position.x = 1;
-    let now = 1000;
-    for (let t = 0; t < 20; t++) hero.animate((now += 50), 0, 4.5);
-    hero.group.updateMatrixWorld(true);
-    const shoulder = hero.group.getObjectByName("Shoulder_L")!.getWorldPosition(new THREE.Vector3());
-    const arm = hero.group.getObjectByName("Hand_L")!.getWorldPosition(new THREE.Vector3()).sub(shoulder);
-    // As swung, 0.87 of the arm's length is behind the shoulder; well under that now, and still behind.
-    expect(arm.z / arm.length()).toBeGreaterThan(-0.8);
-    expect(arm.z).toBeLessThan(0);
-    // Behind the back the tuck mostly lets go (the full 22 degrees would leave 0.46 of the length out
-    // to the side), so the elbow stays out beside the hip rather than crossing in over it.
-    expect(arm.x / arm.length()).toBeGreaterThan(0.49);
+  test("runs pumping each arm against the opposite leg, elbows bent, leaning in", () => {
+    const { hero, settle, at } = poseHero();
+    settle(4.5);
+    expect(hero.currentClip()).toBe("Running_B");
+    // The right thigh is forward, so the left arm swings forward and the right back.
+    expect(at("Elbow_L").z).toBeGreaterThan(at("Shoulder_L").z);
+    expect(at("Elbow_R").z).toBeLessThan(at("Shoulder_R").z - 0.05);
+    // Both elbows bent near a right angle: the fists come up ahead of the elbows.
+    for (const side of ["L", "R"]) {
+      const upper = at(`Elbow_${side}`).sub(at(`Shoulder_${side}`)).normalize();
+      const fore = at(`Hand_${side}`).sub(at(`Elbow_${side}`)).normalize();
+      expect(THREE.MathUtils.radToDeg(upper.angleTo(fore))).toBeGreaterThan(65);
+      expect(at(`Hand_${side}`).z).toBeGreaterThan(at(`Elbow_${side}`).z);
+    }
+    // The chest leans into the stride, carrying the head out ahead of the hips.
+    expect(at("Head").z).toBeGreaterThan(at("Hips").z + 0.01);
+    // Standing again, the arms hang back down.
+    settle(0);
+    expect(at("Shoulder_L").y - at("Hand_L").y).toBeGreaterThan(0.35);
+  });
+
+  test("closes the left fist on a two-hander's haft in the guard", () => {
+    // The guard brings the right fist in front of the body; the left arm stays out to the side.
+    const turn = (name: string, axis: [number, number, number], deg: number, base = new THREE.Quaternion()) => {
+      const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(...axis), THREE.MathUtils.degToRad(deg)).multiply(base).toArray();
+      return new THREE.QuaternionKeyframeTrack(`${name}.quaternion`, [0, 1], [...q, ...q]);
+    };
+    const { hero, settle, at } = poseHero(["2H_Melee_Idle"], [turn("Shoulder_R", [0, 1, 0], 70), turn("Elbow_R", [0, 1, 0], 50)]);
+    hero.setEquipment({ ...BARE, weapon: gearItem("war_maul") });
+    settle(0);
+    expect(hero.currentClip()).toBe("2H_Melee_Idle");
+    // The maul's haft runs along its wrapper's +Y from the right palm; the left palm sits on that
+    // line a hand's width or more up it, though the clip holds the arms straight out apart.
+    const weapon = hero.group.getObjectByName("Hand_R")!.children.find((c) => c.name.startsWith("held:"))!;
+    const origin = weapon.getWorldPosition(new THREE.Vector3());
+    const axis = new THREE.Vector3(0, 1, 0).applyQuaternion(weapon.getWorldQuaternion(new THREE.Quaternion()));
+    const palmL = hero.group.getObjectByName("Hand_L")!.localToWorld(new THREE.Vector3(0.1, 0, 0));
+    const along = palmL.clone().sub(origin).dot(axis);
+    const off = palmL.clone().sub(origin).sub(axis.clone().multiplyScalar(along)).length();
+    expect(off).toBeLessThan(0.003);
+    expect(Math.abs(along)).toBeGreaterThan(0.1);
+    expect(at("Hand_L").distanceTo(at("Shoulder_L"))).toBeLessThan(0.54);
   });
 
   test("says which kit is missing instead of drawing nothing", () => {

@@ -1,0 +1,154 @@
+import * as THREE from "three";
+import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import { gripInto } from "../render/gear";
+import { makeAnimRig } from "../render/modelRigs";
+import { SYNTY_HUMAN_RIG, type ClipId } from "../render/rigSpec";
+import { buildFigure, retargetKayKit } from "./figure";
+
+/**
+ * Dev page (/proxy.html): the hero's AnimRig on a Viking-proportioned
+ * mannequin playing the retargeted KayKit clips, for checking arm poses and
+ * grips without the Synty pack. Renders strips of one motion over time:
+ * `window.__proxy.strip({ gait, clip, weapon, view, frames, span })`.
+ */
+
+/** A synthetic clock: AnimRig times one-shots with performance.now(). */
+let clock = 0;
+performance.now = () => clock;
+
+const CLIPS = [
+  "Idle", "Idle_Combat", "2H_Melee_Idle", "Walking_A", "Running_B",
+  "1H_Melee_Attack_Chop", "1H_Melee_Attack_Slice_Diagonal", "1H_Melee_Attack_Slice_Horizontal",
+  "2H_Melee_Attack_Chop", "2H_Melee_Attack_Slice", "2H_Melee_Attack_Stab", "2H_Melee_Attack_Spin",
+  "Unarmed_Melee_Attack_Punch_A", "Unarmed_Melee_Attack_Punch_B", "Unarmed_Melee_Attack_Kick",
+  "Spellcast_Shoot", "Spellcast_Raise", "2H_Ranged_Shoot", "2H_Ranged_Aiming", "Cheer", "Death_A",
+];
+
+const loader = new GLTFLoader();
+const load = (url: string) => loader.loadAsync(url);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(1);
+renderer.shadowMap.enabled = true;
+document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x2b2a33);
+scene.add(new THREE.HemisphereLight(0xdfe6f0, 0x3a3228, 1.6));
+const sun = new THREE.DirectionalLight(0xfff1d8, 2.2);
+sun.position.set(6, 12, 8);
+sun.castShadow = true;
+sun.shadow.camera.left = -20;
+sun.shadow.camera.right = 20;
+sun.shadow.camera.top = 10;
+sun.shadow.camera.bottom = -10;
+sun.shadow.mapSize.set(2048, 2048);
+scene.add(sun);
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(200, 200), new THREE.MeshStandardMaterial({ color: 0x45413a, roughness: 1 }));
+ground.rotation.x = -Math.PI / 2;
+ground.receiveShadow = true;
+scene.add(ground);
+
+const [kaykit, sword, axe, greatsword] = await Promise.all([
+  load("/assets-src/kaykit/characters/Skeleton_Warrior.glb"),
+  load("/assets-src/kaykit/weapons/sword_1handed.gltf"),
+  load("/assets-src/kaykit/weapons/axe_2handed.gltf"),
+  load("/assets-src/kaykit/weapons/sword_2handed.gltf"),
+]);
+const template = buildFigure();
+const clips = retargetKayKit(kaykit.scene, kaykit.animations, template, CLIPS);
+
+/** A held piece the way gear.ts hands one over: a wrapper with the length up +Y. */
+type Weapon = "sword" | "axe2h" | "sword2h";
+const WEAPONS: Record<Weapon, { scene: () => THREE.Object3D; scale: number }> = {
+  sword: { scene: () => sword.scene, scale: 0.55 },
+  axe2h: { scene: () => axe.scene, scale: 0.6 },
+  sword2h: { scene: () => greatsword.scene, scale: 0.62 },
+};
+function weaponModel(kind: Weapon): THREE.Object3D {
+  const model = WEAPONS[kind].scene().clone(true);
+  model.scale.setScalar(WEAPONS[kind].scale);
+  const wrapper = new THREE.Group();
+  wrapper.add(model);
+  return wrapper;
+}
+
+type View = "game" | "side" | "front" | "back";
+interface StripOpts {
+  gait?: "idle" | "run" | "walk";
+  clip?: ClipId;
+  weapon?: "none" | Weapon;
+  view?: View;
+  frames?: number;
+  /** Seconds the strip covers. */
+  span?: number;
+  /** Seconds into the motion the strip starts. */
+  from?: number;
+  width?: number;
+  height?: number;
+  /** Half the view's height in metres (1.25 shows the whole figure). */
+  zoom?: number;
+  /** Height the view centres on. */
+  centre?: number;
+}
+
+const placed: THREE.Object3D[] = [];
+
+function strip(opts: StripOpts): void {
+  const { gait = "idle", clip, weapon = "none", view = "game", frames = 8, span = 1, from = 0.5, width = 1760, height = 420, zoom = 1.25, centre = 0.8 } = opts;
+  for (const o of placed) o.removeFromParent();
+  placed.length = 0;
+  const camDir = {
+    game: new THREE.Vector3(14, 18, 14),
+    side: new THREE.Vector3(10, 1.5, 0),
+    front: new THREE.Vector3(1.5, 1.5, 10),
+    back: new THREE.Vector3(-1.5, 2, -10),
+  }[view].normalize();
+  const right = new THREE.Vector3(0, 1, 0).cross(camDir).normalize().negate();
+  const gap = 1.25 * Math.min(1, zoom / 1.25) + 0.2;
+  for (let i = 0; i < frames; i++) {
+    const fig = buildFigure();
+    const mixer = new THREE.AnimationMixer(fig.group);
+    const actions = new Map(clips.map((c) => [c.name, mixer.clipAction(c)]));
+    const rig = makeAnimRig({ group: fig.group, mixer, actions, handSlotR: fig.bones.get("Hand_R")!, handSlotL: fig.bones.get("Hand_L")! }, SYNTY_HUMAN_RIG, "idle", gait === "walk" ? "walk" : "run");
+    if (weapon !== "none") {
+      const w = weaponModel(weapon);
+      rig.attach("r", w);
+      if (weapon !== "sword") {
+        rig.setIdle("idle2h");
+        (rig as { setTwoHandGrip?: (w: THREE.Object3D | null) => void }).setTwoHandGrip?.(w);
+      }
+    }
+    const holder = new THREE.Group();
+    holder.add(fig.group);
+    // Hero scale as in the game.
+    fig.group.scale.setScalar((2.17 * 0.72) / 1.8);
+    holder.position.copy(right.clone().multiplyScalar((i - (frames - 1) / 2) * gap));
+    scene.add(holder);
+    placed.push(holder);
+    const speed = gait === "idle" ? 0 : gait === "walk" ? 2 : 4.5;
+    const t = from + (frames > 1 ? (i / (frames - 1)) * span : 0);
+    clock = 0;
+    const dt = 1000 / 60;
+    if (clip) {
+      // Settle into the stance, then swing.
+      for (; clock < 1000; clock += dt) rig.animate(clock, 0, speed);
+      rig.oneShot(clip);
+      const end = clock + t * 1000;
+      for (; clock < end; clock += dt) rig.animate(clock, 0, speed);
+      rig.animate(end, 0, speed);
+    } else {
+      const end = t * 1000 + 1000;
+      for (; clock < end; clock += dt) rig.animate(clock, 0, speed);
+    }
+  }
+  const aspect = width / height;
+  const halfH = zoom;
+  const cam = new THREE.OrthographicCamera(-halfH * aspect, halfH * aspect, halfH, -halfH, 0.1, 100);
+  cam.position.copy(camDir.clone().multiplyScalar(30)).add(new THREE.Vector3(0, centre, 0));
+  cam.lookAt(0, centre, 0);
+  renderer.setSize(width, height);
+  renderer.render(scene, cam);
+}
+
+(window as unknown as { __proxy: unknown }).__proxy = { strip, clips: clips.map((c) => c.name) };
+document.title = "proxy ready";

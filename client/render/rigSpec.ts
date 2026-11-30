@@ -21,6 +21,8 @@ export type ClipId =
   | "attackChop1h"
   /** A one-handed cut from high to low, alternated with the flat slice. */
   | "attackDiagonal1h"
+  /** A one-handed thrust. */
+  | "attackStab1h"
   /** A flat one-handed cut, the monsters' default swing. */
   | "slash"
   | "attack2h"
@@ -127,6 +129,7 @@ const KAYKIT_CLIPS = {
   attack1h: "1H_Melee_Attack_Slice_Horizontal",
   attackChop1h: "1H_Melee_Attack_Chop",
   attackDiagonal1h: "1H_Melee_Attack_Slice_Diagonal",
+  attackStab1h: "1H_Melee_Attack_Stab",
   slash: "1H_Melee_Attack_Slice_Horizontal",
   attack2h: "2H_Melee_Attack_Chop",
   attackStab2h: "2H_Melee_Attack_Stab",
@@ -185,6 +188,7 @@ const GOBLIN_FALLBACKS: Record<ClipId, string> = {
   attack1h: "Idle_Fidget_Swipe",
   attackChop1h: "Idle_Fidget_Swipe",
   attackDiagonal1h: "Idle_Fidget_Swipe",
+  attackStab1h: "Idle_Fidget_Swipe",
   slash: "Idle_Fidget_Swipe",
   attack2h: "Idle_Fidget_Swipe",
   attackStab2h: "Idle_Fidget_Swipe",

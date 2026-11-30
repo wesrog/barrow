@@ -1,7 +1,8 @@
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { gripInto } from "../render/gear";
-import { makeAnimRig } from "../render/modelRigs";
+import { makeAnimRig, slideGripToButt } from "../render/modelRigs";
+import { WEAPON_STYLES, type WeaponKind } from "../render/swings";
 import { SYNTY_HUMAN_RIG, type ClipId } from "../render/rigSpec";
 import { buildFigure, retargetKayKit } from "./figure";
 
@@ -18,7 +19,7 @@ performance.now = () => clock;
 
 const CLIPS = [
   "Idle", "Idle_Combat", "2H_Melee_Idle", "Walking_A", "Running_B",
-  "1H_Melee_Attack_Chop", "1H_Melee_Attack_Slice_Diagonal", "1H_Melee_Attack_Slice_Horizontal",
+  "1H_Melee_Attack_Chop", "1H_Melee_Attack_Slice_Diagonal", "1H_Melee_Attack_Slice_Horizontal", "1H_Melee_Attack_Stab",
   "2H_Melee_Attack_Chop", "2H_Melee_Attack_Slice", "2H_Melee_Attack_Stab", "2H_Melee_Attack_Spin",
   "Unarmed_Melee_Attack_Punch_A", "Unarmed_Melee_Attack_Punch_B", "Unarmed_Melee_Attack_Kick",
   "Spellcast_Shoot", "Spellcast_Raise", "2H_Ranged_Shoot", "2H_Ranged_Aiming", "Cheer", "Death_A",
@@ -48,27 +49,52 @@ ground.rotation.x = -Math.PI / 2;
 ground.receiveShadow = true;
 scene.add(ground);
 
-const [kaykit, sword, axe, greatsword] = await Promise.all([
+const [kaykit, sword, axe, greatsword, hatchet] = await Promise.all([
   load("/assets-src/kaykit/characters/Skeleton_Warrior.glb"),
   load("/assets-src/kaykit/weapons/sword_1handed.gltf"),
   load("/assets-src/kaykit/weapons/axe_2handed.gltf"),
   load("/assets-src/kaykit/weapons/sword_2handed.gltf"),
+  load("/assets-src/kaykit/weapons/axe_1handed.gltf"),
 ]);
 const template = buildFigure();
 const clips = retargetKayKit(kaykit.scene, kaykit.animations, template, CLIPS);
 
-/** A held piece the way gear.ts hands one over: a wrapper with the length up +Y. */
-type Weapon = "sword" | "axe2h" | "sword2h";
-const WEAPONS: Record<Weapon, { scene: () => THREE.Object3D; scale: number }> = {
-  sword: { scene: () => sword.scene, scale: 0.55 },
-  axe2h: { scene: () => axe.scene, scale: 0.6 },
-  sword2h: { scene: () => greatsword.scene, scale: 0.62 },
+/** A spear: a long ash shaft with an iron head, pivoted at its middle like the Viking kit's. */
+function spearScene(): THREE.Object3D {
+  const g = new THREE.Group();
+  const wood = new THREE.MeshStandardMaterial({ color: 0x7a5a3a, roughness: 0.8, flatShading: true });
+  const iron = new THREE.MeshStandardMaterial({ color: 0xb0b8c0, roughness: 0.4, flatShading: true });
+  const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 2.2, 6), wood);
+  g.add(shaft);
+  const head = new THREE.Mesh(new THREE.ConeGeometry(0.07, 0.4, 4), iron);
+  head.position.y = 1.3;
+  head.scale.z = 0.3;
+  g.add(head);
+  return g;
+}
+
+/**
+ * Held pieces the way gear.ts hands one over: a wrapper with the length up +Y.
+ * `mid` re-pivots a piece at the middle of its length, as the Viking two-handers
+ * are (KayKit's sit on their butts), so the grip slide has its real work to do.
+ */
+type Weapon = "sword" | "axe1h" | "axe2h" | "sword2h" | "spear";
+const WEAPONS: Record<Weapon, { scene: () => THREE.Object3D; scale: number; kind: WeaponKind; mid?: boolean }> = {
+  sword: { scene: () => sword.scene, scale: 0.55, kind: "sword" },
+  axe1h: { scene: () => hatchet.scene, scale: 0.5, kind: "axe" },
+  axe2h: { scene: () => axe.scene, scale: 0.6, kind: "heavy", mid: true },
+  sword2h: { scene: () => greatsword.scene, scale: 0.62, kind: "heavy" },
+  spear: { scene: spearScene, scale: 0.8, kind: "spear" },
 };
 function weaponModel(kind: Weapon): THREE.Object3D {
   const model = WEAPONS[kind].scene().clone(true);
   model.scale.setScalar(WEAPONS[kind].scale);
   const wrapper = new THREE.Group();
   wrapper.add(model);
+  if (WEAPONS[kind].mid) {
+    const box = new THREE.Box3().setFromObject(wrapper);
+    model.position.y -= (box.min.y + box.max.y) / 2;
+  }
   return wrapper;
 }
 
@@ -89,12 +115,14 @@ interface StripOpts {
   zoom?: number;
   /** Height the view centres on. */
   centre?: number;
+  /** Hold and swing by the weapon's kind (false: as the clips had it, before the styles). */
+  styled?: boolean;
 }
 
 const placed: THREE.Object3D[] = [];
 
 function strip(opts: StripOpts): void {
-  const { gait = "idle", clip, weapon = "none", view = "game", frames = 8, span = 1, from = 0.5, width = 1760, height = 420, zoom = 1.25, centre = 0.8 } = opts;
+  const { gait = "idle", clip, weapon = "none", view = "game", frames = 8, span = 1, from = 0.5, width = 1760, height = 420, zoom = 1.25, centre = 0.8, styled = true } = opts;
   for (const o of placed) o.removeFromParent();
   placed.length = 0;
   const camDir = {
@@ -103,7 +131,8 @@ function strip(opts: StripOpts): void {
     front: new THREE.Vector3(1.5, 1.5, 10),
     back: new THREE.Vector3(-1.5, 2, -10),
   }[view].normalize();
-  const right = new THREE.Vector3(0, 1, 0).cross(camDir).normalize().negate();
+  // The camera looks back along camDir, so its right hand is up x camDir: time runs left to right.
+  const right = new THREE.Vector3(0, 1, 0).cross(camDir).normalize();
   const gap = 1.25 * Math.min(1, zoom / 1.25) + 0.2;
   for (let i = 0; i < frames; i++) {
     const fig = buildFigure();
@@ -112,11 +141,15 @@ function strip(opts: StripOpts): void {
     const rig = makeAnimRig({ group: fig.group, mixer, actions, handSlotR: fig.bones.get("Hand_R")!, handSlotL: fig.bones.get("Hand_L")! }, SYNTY_HUMAN_RIG, "idle", gait === "walk" ? "walk" : "run");
     if (weapon !== "none") {
       const w = weaponModel(weapon);
+      const style = styled ? WEAPON_STYLES[WEAPONS[weapon].kind] : null;
+      if (style?.twoHanded) slideGripToButt(w, style.twoHanded.rightFromButt, 1);
       rig.attach("r", w);
-      if (weapon !== "sword") {
+      const two = WEAPONS[weapon].kind === "heavy" || WEAPONS[weapon].kind === "spear";
+      if (two) {
         rig.setIdle("idle2h");
-        (rig as { setTwoHandGrip?: (w: THREE.Object3D | null) => void }).setTwoHandGrip?.(w);
+        rig.setTwoHandGrip(w);
       }
+      rig.setWeaponStyle(style);
     }
     const holder = new THREE.Group();
     holder.add(fig.group);

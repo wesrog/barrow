@@ -116,7 +116,16 @@ HUD. The renderer reads sim state; it never reaches into sim internals to mutate
   free arm's guard during one-handed swings, as directions in the torso's frame; each bone's rest
   direction and elbow hinge come from the bind pose, so no rig's bone frames are hard-coded. A
   two-handed weapon (`AnimRig.setTwoHandGrip`) puts the left fist on the free part of its haft
-  (`haftReach`) with a two-bone reach. `rigSpec.ts` is the seam between the scene and any model set: the scene asks rigs for
+  (`haftReach`) with a two-bone reach. `swings.ts` gives each weapon kind (a `SyntyWeaponLook`'s `kind`: sword, axe, knife,
+  heavy, spear) its own ready stance and attack swings, authored as the weapon's path: keys of the
+  right fist's place (arm lengths from the right shoulder, body frame), the way the weapon points,
+  and the chest's twist and lean, in clip seconds with the blow on `CONTACT` (0.32 s, when the sim
+  lands it at the hero's 1.6x swing speed); the weapon speeds into that key rather than settling on
+  it, and the edge faces the tip's travel. The rig reaches the arms to the fist (`driveWeapon`), a
+  styled two-hander is slid to be held near its butt (`slideGripToButt`) with the left fist at the
+  style's `leftAt` on the haft, and the hero's `attackClip` draws from the style's swings. The clip
+  still plays under it for legs and hips. Check them with the proxy strip (`styled: false` shows the
+  clip's own arms). `rigSpec.ts` is the seam between the scene and any model set: the scene asks rigs for
   semantic clips (`death`, `cast`, `attack2h`...) and bone roles (`handR`, `head`...), and each
   family's `RigSpec` maps them to its own names and weapon grip. `models.ts` loads the Synty
   kits (the only models; a missing kit throws with the kit's name and the lobby shows it) and

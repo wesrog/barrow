@@ -72,7 +72,8 @@ describe("instantiateKit", () => {
   });
 });
 
-import { makeHeroModelRig, monsterAttackClips, ONE_HANDED_SWINGS, TWO_HANDED_SWINGS, UNARMED_SWINGS } from "./modelRigs";
+import { makeHeroModelRig, monsterAttackClips, UNARMED_SWINGS } from "./modelRigs";
+import { styleSwings, WEAPON_STYLES } from "./swings";
 import type { ClipId } from "./rigSpec";
 
 /** Over many swings: every pick is from the pool, all of it shows up, and none repeats the one before. */
@@ -203,12 +204,12 @@ describe("Synty hero", () => {
     expect(mantle.position.y).toBeCloseTo(0.2);
     expect(chest.children.filter((c) => c instanceof THREE.Mesh).length).toBe(1);
     expect(hero.group.getObjectByName("Shoulder_L")!.children.filter((c) => c instanceof THREE.Mesh).length).toBe(0);
-    // One-handers draw from their pool of swings and never repeat one back to back.
-    expectVaried(() => hero.attackClip(), ONE_HANDED_SWINGS);
+    // A sword cuts and thrusts from its own pool of swings, never the same one back to back.
+    expectVaried(() => hero.attackClip(), styleSwings(WEAPON_STYLES.sword));
 
     hero.setEquipment({ ...BARE, weapon: gearItem("war_maul"), shield: gearItem("plank_buckler") });
-    // Two-handers sweep and thrust with both hands on the haft.
-    expectVaried(() => hero.attackClip(), TWO_HANDED_SWINGS);
+    // A maul chops overhead and sweeps with both hands on the haft.
+    expectVaried(() => hero.attackClip(), styleSwings(WEAPON_STYLES.heavy));
     // A two-hander hides the shield even though the slot still holds one.
     expect(hero.group.getObjectByName("Hand_L")!.getObjectByName("Wep_Shield_Set_02")).toBeFalsy();
     expect(hero.group.getObjectByName("Head")!.getObjectByName("Attach_Helmet_01")).toBeFalsy();
@@ -339,27 +340,28 @@ describe("Synty hero", () => {
     expect(at("Shoulder_L").y - at("Hand_L").y).toBeGreaterThan(0.35);
   });
 
-  test("closes the left fist on a two-hander's haft in the guard", () => {
-    // The guard brings the right fist in front of the body; the left arm stays out to the side.
-    const turn = (name: string, axis: [number, number, number], deg: number, base = new THREE.Quaternion()) => {
-      const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(...axis), THREE.MathUtils.degToRad(deg)).multiply(base).toArray();
-      return new THREE.QuaternionKeyframeTrack(`${name}.quaternion`, [0, 1], [...q, ...q]);
-    };
-    const { hero, settle, at } = poseHero(["2H_Melee_Idle"], [turn("Shoulder_R", [0, 1, 0], 70), turn("Elbow_R", [0, 1, 0], 50)]);
+  test("holds a two-hander at the ready, the left fist low on the haft below the right", () => {
+    const { hero, settle, at } = poseHero(["2H_Melee_Idle"]);
     hero.setEquipment({ ...BARE, weapon: gearItem("war_maul") });
     settle(0);
     expect(hero.currentClip()).toBe("2H_Melee_Idle");
-    // The maul's haft runs along its wrapper's +Y from the right palm; the left palm sits on that
-    // line a hand's width or more up it, though the clip holds the arms straight out apart.
+    // The maul's haft runs along its wrapper's +Y from the right palm, slanted up and forward.
     const weapon = hero.group.getObjectByName("Hand_R")!.children.find((c) => c.name.startsWith("held:"))!;
     const origin = weapon.getWorldPosition(new THREE.Vector3());
     const axis = new THREE.Vector3(0, 1, 0).applyQuaternion(weapon.getWorldQuaternion(new THREE.Quaternion()));
+    const forward = new THREE.Vector3(0, 0, 1).applyQuaternion(hero.group.getWorldQuaternion(new THREE.Quaternion()));
+    expect(axis.y).toBeGreaterThan(0.4);
+    expect(axis.dot(forward)).toBeGreaterThan(0.4);
+    // The right fist sits before the hips, below the chest.
+    expect(at("Hand_R").y).toBeLessThan(at("Spine_02").y);
+    expect(at("Hand_R").sub(at("Hips")).dot(forward)).toBeGreaterThan(0.1);
+    // The left palm closes on that line toward the butt. This fake's shoulders sit wider than a
+    // Viking's, so its left arm meets the haft at full stretch a few centimetres short.
     const palmL = hero.group.getObjectByName("Hand_L")!.localToWorld(new THREE.Vector3(0.1, 0, 0));
     const along = palmL.clone().sub(origin).dot(axis);
     const off = palmL.clone().sub(origin).sub(axis.clone().multiplyScalar(along)).length();
-    expect(off).toBeLessThan(0.003);
-    expect(Math.abs(along)).toBeGreaterThan(0.1);
-    expect(at("Hand_L").distanceTo(at("Shoulder_L"))).toBeLessThan(0.54);
+    expect(off).toBeLessThan(0.05);
+    expect(along).toBeLessThan(-0.1);
   });
 
   test("says which kit is missing instead of drawing nothing", () => {

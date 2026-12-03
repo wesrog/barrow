@@ -24,6 +24,8 @@ import {
   type RigSpec,
 } from "./rigSpec";
 import { makeMonsterRig as makeProceduralRig, type Rig } from "./rigs";
+import { CONTACT, edgeAt, sampleSwing, styleSwings, WEAPON_STYLES, type Swing, type SwingKey, type SwingPose, type WeaponKind, type WeaponStyle } from "./swings";
+import { aimArm, BREATH_PERIOD, haftReach, orientBone, solveElbow, strideFromThighs, type ArmAim, type ArmPose } from "./armPose";
 
 /**
  * Animated-model rigs. Same Rig contract as the procedural ones:
@@ -84,13 +86,59 @@ function applyRarityGlow(obj: THREE.Object3D, item: Item, intensity = 0.07): voi
   });
 }
 
-/** An arm the gait repose moves: its upper bone, elbow (the child toward the hand) and hand; side +1 left. */
+/** An arm the arm pose moves: its upper bone, elbow (the bone between it and the hand) and hand,
+ * side +1 for the left, and each bone's direction and elbow hinge in its own frame at rest. */
 interface PosedArm {
   upper: THREE.Object3D;
   elbow: THREE.Object3D;
   hand: THREE.Object3D;
   side: number;
+  upperDir: THREE.Vector3;
+  upperHinge: THREE.Vector3;
+  foreDir: THREE.Vector3;
+  foreHinge: THREE.Vector3;
+  /** The wrist straight, as bound: the hand's rest rotation under the forearm. */
+  handRest: THREE.Quaternion;
 }
+
+/** The bones the body pose moves, measured once in the bind pose. */
+interface PosedBody {
+  chest: THREE.Object3D | null;
+  head: THREE.Object3D | null;
+  /** The chest's rest rotation in the character group's frame: the torso frame is its turn from there. */
+  chestRest: THREE.Quaternion;
+  arms: PosedArm[];
+  /** Each leg's thigh and shin bones (left, right), for reading the stride. */
+  legs: [THREE.Object3D, THREE.Object3D][] | null;
+  /** The hips, and each leg's thigh, shin and ankle (left, right), for stepping into a swing. */
+  hips: THREE.Object3D | null;
+  stance: { upper: THREE.Object3D; elbow: THREE.Object3D; hand: THREE.Object3D }[] | null;
+  /** The bind pose's hips and feet in the character group's frame (places local to it, turns
+   * relative to it), and a leg's length there: the stance a swing stands its own legs on. */
+  bind: { hipsAt: THREE.Vector3; hipsQ: THREE.Quaternion; feet: { at: THREE.Vector3; q: THREE.Quaternion }[]; leg: number } | null;
+}
+
+/** What drives the held weapon and the body around it for a frame: a swing's pose, or the stance. */
+type WeaponDrive = SwingPose & { edge: THREE.Vector3; w: number; swing: boolean };
+
+/** How much of a swing's chest twist the hips take (the chest turns the rest on top of them). */
+const HIP_TWIST_SHARE = 0.4;
+/** How high a stepping foot lifts, in leg lengths, per leg length a second it slides. */
+const STEP_LIFT = 0.06;
+/**
+ * The fighting stance a swing stands on, from the bind pose (feet under the
+ * hips), in leg lengths in the body's frame: the left foot a little ahead and
+ * the right behind, both a touch wider, and the hips let down so the knees are
+ * soft rather than locked.
+ */
+const SWING_STANCE = { feet: [new THREE.Vector3(0.05, 0, 0.13), new THREE.Vector3(-0.05, 0, -0.11)], hipsDown: 0.05 };
+
+/** Most the haft turns off the right fist's grip to lie toward the left palm (radians). */
+const HAFT_TURN = THREE.MathUtils.degToRad(40);
+/** Milliseconds a swing's hold on the weapon takes to let go once the clip after it takes over. */
+const SWING_FADE = 180;
+/** The least gap between the fists on a two-handed haft, in hand-bone units (about metres). */
+const TWO_HAND_GAP = 0.13;
 
 class AnimRig implements ModelRig {
   group: THREE.Group;
@@ -105,21 +153,26 @@ class AnimRig implements ModelRig {
   private walkName: string | undefined;
   /** Cells per second at which the gait clip plays at 1x. */
   private walkRef: number;
-  /** How the gait is reposed on top of the clip (angles in radians), or null for as authored. */
-  private walkPose: { lean: number; headUp: number; elbowBend: number; tuck: number; forward: number; easeBack: number; tuckBehind: number } | null;
-  /** The bones the repose moves, with the clip's own local rotations saved while it is applied,
-   * so the next update starts clean. */
-  private posed: {
-    chest: THREE.Object3D | null;
-    head: THREE.Object3D | null;
-    arms: PosedArm[];
-    saved: Map<THREE.Object3D, THREE.Quaternion>;
-  } | null = null;
+  /** How the gait leans (radians), or null for upright as authored. */
+  private walkLean: { lean: number; headUp: number } | null;
+  /** Arm poses from the spec: at rest in the plain idle, on the move, and carrying a two-hander. */
+  private arms: { idle: ArmPose | null; gait: ArmPose | null; carry: { l: ArmPose; r: ArmPose } | null; guard: ArmPose | null };
+  /** The clip the arm pose's rest stance belongs to (the plain idle; a guard or combat stance keeps its own arms). */
+  private plainIdle: string | undefined;
+  private body: PosedBody | null = null;
+  /** Bones moved after the mixer, with the clip's local rotations: put back before the next update,
+   * since the mixer skips rewriting a bone whose keyed value has not changed. */
+  private saved = new Map<THREE.Object3D, THREE.Quaternion>();
+  private savedPos = new Map<THREE.Object3D, THREE.Vector3>();
+  /** The stride's reach, tracked from the thighs, so the arm swing spans -1 to 1 at any clip. */
+  private strideAmp = 0.5;
+  /** A two-handed weapon in the right fist: the left hand closes on its haft, which runs free this
+   * far up and down from the right fist (wrapper units) before the head or the butt. */
+  private twoHand: { weapon: THREE.Object3D; up: number; down: number } | null = null;
+  /** How the held weapon is carried and swung by its kind, and its swings by clip name. */
+  private style: WeaponStyle | null = null;
+  private styleSwings = new Map<string, Swing>();
   private static readonly bodyQ = new THREE.Quaternion();
-  private static readonly tmpQ = new THREE.Quaternion();
-  private static readonly handQ = new THREE.Quaternion();
-  private static readonly reachTmp = new THREE.Vector3();
-  private static readonly shoulderTmp = new THREE.Vector3();
   footfall?: () => void;
   /** Footfall detection: each shin's last world height and direction of travel. */
   private feet: { bone: THREE.Object3D; y: number; dy: number }[] | null = null;
@@ -135,29 +188,29 @@ class AnimRig implements ModelRig {
     this.walkName = this.clipName(walk) ?? this.clipName("walk");
     const gait = this.clipName(walk) ? walk : "walk";
     this.walkRef = gaitSpeedRef(spec, gait);
-    const pose = spec.gaitPose?.[gait];
+    const lean = spec.gaitPose?.[gait];
     const rad = THREE.MathUtils.degToRad;
-    this.walkPose = pose
-      ? {
-          lean: rad(pose.lean ?? 0),
-          headUp: pose.headUp ?? 0,
-          elbowBend: rad(pose.elbowBend ?? 0),
-          tuck: rad(pose.tuck ?? 0),
-          forward: rad(pose.forward ?? 0),
-          easeBack: pose.easeBack ?? 0,
-          tuckBehind: pose.tuckBehind ?? 1,
-        }
-      : null;
+    this.walkLean = lean ? { lean: rad(lean.lean ?? 0), headUp: lean.headUp ?? 0 } : null;
+    this.arms = {
+      idle: spec.armPose?.idle ?? null,
+      gait: spec.armPose?.gait?.[gait] ?? null,
+      carry: spec.armPose?.carry2h ?? null,
+      guard: spec.armPose?.guard ?? null,
+    };
+    this.plainIdle = this.clipName("idle");
+    // Measured now, before the first mixer update, while the skeleton stands in its bind pose.
+    if (spec.armPose || this.walkLean) this.body = this.measureBody();
     if (this.idleName) this.play(this.idleName);
   }
 
   private lastPick: ClipId | null = null;
 
   pick(pool: readonly ClipId[]): ClipId {
-    const fresh = pool.length > 1 ? pool.filter((c) => c !== this.lastPick) : pool;
-    // Prefer swings this rig can actually play; a missing one would stand still.
-    const playable = fresh.filter((c) => this.clipName(c));
-    const from = playable.length > 0 ? playable : fresh;
+    // Only swings this rig can actually play (a missing one would stand still), then a fresh one if any.
+    const playable = pool.filter((c) => this.clipName(c));
+    const can = playable.length > 0 ? playable : pool;
+    const fresh = can.length > 1 ? can.filter((c) => c !== this.lastPick) : can;
+    const from = fresh.length > 0 ? fresh : can;
     const clip = from[Math.floor(Math.random() * from.length)]!;
     this.lastPick = clip;
     return clip;
@@ -201,6 +254,8 @@ class AnimRig implements ModelRig {
   }
 
   private moveCancels = true;
+  /** When moving may first cancel the one-shot (performance.now ms): not before an attack's blow lands. */
+  private cancelFrom = 0;
 
   oneShot(clip: ClipId, opts: { hold?: boolean; timeScale?: number; cancelOnMove?: boolean; startAt?: number; endAt?: number } = {}): void {
     const name = this.clipName(clip);
@@ -217,6 +272,9 @@ class AnimRig implements ModelRig {
     action.time = start;
     const end = opts.endAt !== undefined ? Math.min(opts.endAt, action.getClip().duration) : action.getClip().duration * 0.85;
     this.oneShotUntil = opts.hold ? Number.POSITIVE_INFINITY : performance.now() + (Math.max(0, end - start) / action.timeScale) * 1000;
+    // The hero is often still easing out of a step when the swing arrives; a cancel then would
+    // drop the swing in its first frames, leaving only its sound.
+    this.cancelFrom = performance.now() + ((CONTACT + 0.12) / action.timeScale) * 1000;
   }
 
   release(): void {
@@ -236,7 +294,7 @@ class AnimRig implements ModelRig {
     const dt = this.lastNow === null ? 1 / 60 : Math.min(0.1, (now - this.lastNow) / 1000);
     this.lastNow = now;
     // Running cancels an attack pose — feet beat frozen swings.
-    if (this.oneShotUntil > 0 && this.oneShotUntil !== Number.POSITIVE_INFINITY && this.moveCancels && speed > 1.0) {
+    if (this.oneShotUntil > 0 && this.oneShotUntil !== Number.POSITIVE_INFINITY && this.moveCancels && speed > 1.0 && now >= this.cancelFrom) {
       this.oneShotUntil = 0;
     }
     // Walking or running lowers a held stance; so does waiting it out.
@@ -258,7 +316,7 @@ class AnimRig implements ModelRig {
     }
     this.restorePose();
     this.inst.mixer.update(dt);
-    this.reposeGait();
+    this.poseBody(now, dt);
     if (this.footfall) this.trackFootfalls(speed);
   }
 
@@ -269,90 +327,511 @@ class AnimRig implements ModelRig {
     bone.updateWorldMatrix(false, true);
   }
 
+  /** Give a bone a world rotation. */
+  private static setWorld(bone: THREE.Object3D, q: THREE.Quaternion): void {
+    const parentQ = bone.parent ? bone.parent.getWorldQuaternion(new THREE.Quaternion()) : new THREE.Quaternion();
+    bone.quaternion.copy(parentQ.invert().multiply(q));
+    bone.updateWorldMatrix(false, true);
+  }
+
   /** A rotation about one of the body's own axes (the character group's), as a world-space turn. */
   private static bodyTurn(x: number, y: number, z: number, angle: number): THREE.Quaternion {
     return new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(x, y, z).applyQuaternion(AnimRig.bodyQ), angle);
   }
 
+  private static worldPos(o: THREE.Object3D): THREE.Vector3 {
+    return o.getWorldPosition(new THREE.Vector3());
+  }
+
+  private static worldQ(o: THREE.Object3D): THREE.Quaternion {
+    return o.getWorldQuaternion(new THREE.Quaternion());
+  }
+
   /**
-   * Repose the body while the gait plays, as much as its clip is weighted in
-   * (fading with it into a swing or the idle). The chest pitches forward into
-   * the stride and the head takes some of that back. The upper arms turn in
-   * toward the body about its forward axis and are carried forward about its
-   * side axis, a set amount plus a share of however far the elbow swings
-   * behind the shoulder; the in-turn lets go as the arm goes back, so the
-   * elbow passes beside the hip. The hands keep the clip's rotation relative
-   * to the leaning body, then the forearms bend up at the elbow and carry the
-   * fists (and what they hold) up with them. The mixer skips writing a bone
-   * whose value has not changed, so the clip's rotations are put back before
-   * each update (restorePose) rather than trusted to be rewritten.
+   * The bones the body pose moves, with each arm's rest direction and elbow
+   * hinge in the bone's own frame. In the bind pose (a T-pose, palms down) an
+   * elbow folds the forearm toward the body's front, so the hinge is the
+   * arm's direction crossed with forward. Arms without an elbow bone between
+   * shoulder and hand are left to the clip.
    */
-  private reposeGait(): void {
-    const pose = this.walkPose;
-    if (!pose || !this.walkName) return;
-    const walk = this.inst.actions.get(this.walkName);
-    // A faded-out action keeps its last weight once the mixer drops it; only a running one counts.
-    const weight = walk?.isRunning() ? walk.getEffectiveWeight() : 0;
-    if (weight <= 0) return;
-    if (!this.posed) {
-      const arms: PosedArm[] = [];
-      for (const [upperRole, handRole, side] of [["upperArmL", "handL", 1], ["upperArmR", "handR", -1]] as const) {
-        const upper = this.bone(upperRole);
-        const hand = this.bone(handRole);
-        if (!upper || !hand) continue;
-        // The elbow: the bone below the upper arm on the way to the hand.
-        let elbow: THREE.Object3D = hand;
-        while (elbow.parent && elbow.parent !== upper) elbow = elbow.parent;
-        if (elbow.parent !== upper) continue;
-        arms.push({ upper, elbow, hand, side });
-      }
-      this.posed = { chest: this.bone("chest"), head: this.bone("head"), arms, saved: new Map() };
+  private measureBody(): PosedBody {
+    this.group.updateWorldMatrix(true, true);
+    const groupQ = AnimRig.worldQ(this.group);
+    const forward = new THREE.Vector3(0, 0, 1).applyQuaternion(groupQ);
+    const local = (bone: THREE.Object3D, v: THREE.Vector3) => v.clone().applyQuaternion(AnimRig.worldQ(bone).invert()).normalize();
+    const arms: PosedArm[] = [];
+    for (const [upperRole, handRole, side] of [["upperArmL", "handL", 1], ["upperArmR", "handR", -1]] as const) {
+      const upper = this.bone(upperRole);
+      const hand = this.bone(handRole);
+      if (!upper || !hand) continue;
+      let elbow: THREE.Object3D = hand;
+      while (elbow.parent && elbow.parent !== upper) elbow = elbow.parent;
+      if (elbow.parent !== upper || elbow === hand) continue;
+      const upperDir = AnimRig.worldPos(elbow).sub(AnimRig.worldPos(upper)).normalize();
+      const foreDir = AnimRig.worldPos(hand).sub(AnimRig.worldPos(elbow)).normalize();
+      const hinge = new THREE.Vector3().crossVectors(upperDir, forward);
+      if (hinge.lengthSq() < 1e-6) continue;
+      hinge.normalize();
+      arms.push({
+        upper,
+        elbow,
+        hand,
+        side,
+        upperDir: local(upper, upperDir),
+        upperHinge: local(upper, hinge),
+        foreDir: local(elbow, foreDir),
+        foreHinge: local(elbow, hinge),
+        handRest: hand.quaternion.clone(),
+      });
     }
-    const { chest, head, arms, saved } = this.posed;
-    const save = (bone: THREE.Object3D) => {
-      if (!saved.has(bone)) saved.set(bone, bone.quaternion.clone());
+    const chest = this.bone("chest");
+    const legs = ([["upperLegL", "lowerLegL"], ["upperLegR", "lowerLegR"]] as const).map(([t, s]) => [this.bone(t), this.bone(s)]);
+    // The ankle: the shin's child bone that runs on to the foot.
+    const stance = legs.map(([thigh, shin]) => {
+      const ankle = shin?.children.find((c) => (c as THREE.Bone).isBone);
+      return thigh && shin && ankle ? { upper: thigh, elbow: shin, hand: ankle } : null;
+    });
+    return {
+      chest,
+      head: this.bone("head"),
+      chestRest: chest ? groupQ.clone().invert().multiply(AnimRig.worldQ(chest)) : new THREE.Quaternion(),
+      arms,
+      legs: legs.every(([t, s]) => t && s) ? (legs as [THREE.Object3D, THREE.Object3D][]) : null,
+      hips: this.bone("hips"),
+      stance: stance.every((l) => l) ? (stance as { upper: THREE.Object3D; elbow: THREE.Object3D; hand: THREE.Object3D }[]) : null,
+      bind: this.measureStance(stance, groupQ),
     };
+  }
+
+  private measureStance(legs: ({ upper: THREE.Object3D; elbow: THREE.Object3D; hand: THREE.Object3D } | null)[], groupQ: THREE.Quaternion): PosedBody["bind"] {
+    const hips = this.bone("hips");
+    if (!hips || !legs.every((l) => l)) return null;
+    const toGroupQ = (o: THREE.Object3D) => groupQ.clone().invert().multiply(AnimRig.worldQ(o));
+    const local = (o: THREE.Object3D) => this.group.worldToLocal(AnimRig.worldPos(o));
+    const leg = legs[0]!;
+    return {
+      hipsAt: local(hips),
+      hipsQ: toGroupQ(hips),
+      feet: legs.map((l) => ({ at: local(l!.hand), q: toGroupQ(l!.hand) })),
+      leg: local(leg.upper).distanceTo(local(leg.elbow)) + local(leg.elbow).distanceTo(local(leg.hand)),
+    };
+  }
+
+  /** Weight of a running action by clip name (a faded-out action keeps its last weight once dropped). */
+  private weightOf(name: string | undefined): number {
+    const action = name ? this.inst.actions.get(name) : undefined;
+    return action?.isRunning() ? action.getEffectiveWeight() : 0;
+  }
+
+  /** Summed weight of the running clips whose names start with a prefix (a kind of swing). */
+  private swingWeight(prefix: string): number {
+    let w = 0;
+    for (const [name, action] of this.inst.actions) {
+      if (name.startsWith(prefix) && action.isRunning()) w += action.getEffectiveWeight();
+    }
+    return Math.min(1, w);
+  }
+
+  /** How much of the pose comes from clips that hold a two-hander in both hands. */
+  private twoHandWeight(walkWeight: number): number {
+    if (!this.twoHand) return 0;
+    let w = walkWeight;
+    const guard = this.clipName("idle2h");
+    for (const [name, action] of this.inst.actions) {
+      if ((name === guard || name.startsWith("2H_Melee")) && action.isRunning()) w += action.getEffectiveWeight();
+    }
+    return Math.min(1, w);
+  }
+
+  /** A thigh's swing forward of hanging straight down, in the body's frame (radians). */
+  private static thighPitch([thigh, shin]: [THREE.Object3D, THREE.Object3D]): number {
+    const dir = AnimRig.worldPos(shin).sub(AnimRig.worldPos(thigh)).applyQuaternion(AnimRig.bodyQ.clone().invert());
+    return Math.atan2(dir.z, -dir.y);
+  }
+
+  private save(bone: THREE.Object3D): void {
+    if (!this.saved.has(bone)) this.saved.set(bone, bone.quaternion.clone());
+  }
+
+  /**
+   * Pose the body on top of the clip, as much as the clips it belongs to are
+   * weighted in (so it fades with them into a swing). On the move the chest
+   * leans into the stride with the head kept up, and turns a little against
+   * the hips with each stride. The arms take the rig's arm pose: hanging at
+   * rest in the plain idle, swinging with the opposite leg on the move (the
+   * stride read off the thighs, so the arms keep time with any gait clip at
+   * any speed), and carrying a two-hander across the body. Last, a two-handed
+   * weapon is laid through both fists (see gripTwoHanded).
+   */
+  private poseBody(now: number, dt: number): void {
+    const body = this.body;
+    if (!body) return;
+    const wGait = this.weightOf(this.walkName);
+    const wIdle = this.idleName === this.plainIdle && this.arms.idle ? this.weightOf(this.plainIdle) : 0;
+    // A styled one-hander's swings place the off-hand themselves.
+    const wGuard = this.arms.guard && !this.twoHand && !this.style ? this.swingWeight("1H_Melee") : 0;
+    const drive = this.weaponDrive(now, wGait);
+    const wDrive = Math.min(1, drive.reduce((sum, d) => sum + d.w, 0));
+    // A styled two-hander is held in both fists whenever its stance or a swing drives it.
+    const w2h = this.style?.twoHanded ? wDrive : this.twoHandWeight(wGait);
+    if (wGait <= 0 && wIdle <= 0 && w2h <= 0 && wGuard <= 0 && wDrive <= 0) return;
     this.group.updateWorldMatrix(true, true);
     this.group.getWorldQuaternion(AnimRig.bodyQ);
-    // About the side (+X) axis a positive turn tips an upright bone forward, a hanging one back.
-    if (chest && pose.lean !== 0) {
-      save(chest);
-      AnimRig.turnInWorld(chest, AnimRig.bodyTurn(1, 0, 0, pose.lean * weight));
-      if (head && pose.headUp !== 0) {
-        save(head);
-        AnimRig.turnInWorld(head, AnimRig.bodyTurn(1, 0, 0, -pose.lean * pose.headUp * weight));
+
+    // A swing steps and braces the legs under it before anything above the hips is posed.
+    const swings = drive.filter((d) => d.swing);
+    const wSwing = Math.min(1, swings.reduce((sum, d) => sum + d.w, 0));
+    if (wSwing > 0) this.footwork(swings[0]!, wSwing);
+
+    // The stride: +1 with the right thigh forward (the left arm's front), -1 the other way.
+    let stride = 0;
+    if (body.legs && wGait > 0) {
+      const pl = AnimRig.thighPitch(body.legs[0]!);
+      const pr = AnimRig.thighPitch(body.legs[1]!);
+      this.strideAmp = Math.max(Math.abs(pr - pl), this.strideAmp * Math.exp(-dt * 0.8), 0.15);
+      stride = strideFromThighs(pl, pr, this.strideAmp);
+    }
+    const carrying = this.twoHand !== null && this.arms.carry !== null;
+    const gaitArm = (side: number) => (carrying ? (side > 0 ? this.arms.carry!.l : this.arms.carry!.r) : this.arms.gait);
+
+    // About the side (+X) axis a positive turn tips an upright bone forward.
+    const { chest, head } = body;
+    const rad = THREE.MathUtils.degToRad;
+    if (chest && (wGait > 0 || wDrive > 0)) {
+      // A swing turns and bends the chest into the blow.
+      const lean = (this.walkLean?.lean ?? 0) * wGait + rad(drive.reduce((sum, d) => sum + d.lean * d.w, 0));
+      // The left arm coming forward brings the left shoulder with it: a turn to the right.
+      // The hips took part of a swing's twist already (footwork).
+      const swingTwist = drive.reduce((sum, d) => sum + d.twist * d.w * (d.swing && body.hips && body.stance ? 1 - HIP_TWIST_SHARE : 1), 0);
+      const twist = -rad(gaitArm(-1)?.twist ?? 0) * stride * wGait + rad(swingTwist);
+      if (lean !== 0 || twist !== 0) {
+        this.save(chest);
+        AnimRig.turnInWorld(chest, AnimRig.bodyTurn(1, 0, 0, lean).multiply(AnimRig.bodyTurn(0, 1, 0, twist)));
+        if (head) {
+          this.save(head);
+          const headUp = this.walkLean?.headUp ?? 0;
+          AnimRig.turnInWorld(head, AnimRig.bodyTurn(0, 1, 0, -twist).multiply(AnimRig.bodyTurn(1, 0, 0, -lean * headUp)));
+        }
       }
     }
-    for (const arm of arms) {
-      if (!arm.upper.parent) continue;
-      save(arm.upper);
-      save(arm.hand);
-      arm.hand.getWorldQuaternion(AnimRig.handQ);
-      // How far the elbow swings behind the shoulder, in the body's frame (positive: forward).
-      const reach = arm.elbow.getWorldPosition(AnimRig.reachTmp).sub(arm.upper.getWorldPosition(AnimRig.shoulderTmp));
-      reach.applyQuaternion(AnimRig.tmpQ.copy(AnimRig.bodyQ).invert());
-      const behind = Math.max(0, -Math.atan2(reach.z, -reach.y));
-      const forward = pose.forward + pose.easeBack * behind;
-      // The tuck lets go as the elbow goes back, down to its `tuckBehind` share 45 degrees behind.
-      const tuck = pose.tuck * THREE.MathUtils.lerp(1, pose.tuckBehind, Math.min(1, behind / (Math.PI / 4)));
-      // In toward the body about its forward (+Z) axis (a negative turn takes the left arm, +X,
-      // down; a positive one the right), then forward about its side axis.
-      const turn = AnimRig.bodyTurn(0, 0, 1, -arm.side * tuck * weight).premultiply(AnimRig.bodyTurn(1, 0, 0, -forward * weight));
-      AnimRig.turnInWorld(arm.upper, turn);
-      // Give the hand back its world rotation from the clip (the lean included).
-      const handParentQ = arm.hand.parent!.getWorldQuaternion(new THREE.Quaternion());
-      arm.hand.quaternion.copy(handParentQ.invert().multiply(AnimRig.handQ));
-      if (pose.elbowBend !== 0) {
-        save(arm.elbow);
-        AnimRig.turnInWorld(arm.elbow, AnimRig.bodyTurn(1, 0, 0, -pose.elbowBend * weight));
+
+    // The torso's frame: the group's, turned as far as the chest has turned from rest.
+    const torso = chest ? AnimRig.worldQ(chest).multiply(body.chestRest.clone().invert()) : AnimRig.bodyQ.clone();
+    const breath = Math.sin(((now / 1000) * Math.PI * 2) / BREATH_PERIOD);
+    if (wIdle + wGait + wGuard > 0) {
+      const toWorld = (v: THREE.Vector3) => v.clone().applyQuaternion(torso);
+      for (const arm of body.arms) {
+        const poses: { aim: ArmAim; w: number; wrist: number }[] = [];
+        const holding = this.attached[arm.side > 0 ? "l" : "r"] !== null;
+        if (wIdle > 0 && this.arms.idle) poses.push({ aim: aimArm(this.arms.idle, arm.side, 0, breath), w: wIdle, wrist: holding ? this.arms.idle.wristHolding ?? 0 : 0 });
+        const gp = gaitArm(arm.side);
+        if (wGait > 0 && gp) poses.push({ aim: aimArm(gp, arm.side, arm.side > 0 ? stride : -stride), w: wGait, wrist: 0 });
+        if (wGuard > 0 && arm.side > 0) poses.push({ aim: aimArm(this.arms.guard!, arm.side), w: wGuard, wrist: 0 });
+        if (poses.length === 0) continue;
+        // Blend the poses by weight, then over the clip by their total.
+        const total = Math.min(1, poses.reduce((sum, p) => sum + p.w, 0));
+        const blend = (pick: (aim: ArmAim) => THREE.Quaternion) => {
+          const q = pick(poses[0]!.aim);
+          let sum = poses[0]!.w;
+          for (const p of poses.slice(1)) {
+            sum += p.w;
+            q.slerp(pick(p.aim), p.w / sum);
+          }
+          return q;
+        };
+        this.save(arm.upper);
+        this.save(arm.elbow);
+        this.save(arm.hand);
+        const upperQ = blend((aim) => orientBone(arm.upperDir, arm.upperHinge, toWorld(aim.upper), toWorld(aim.hinge)));
+        AnimRig.setWorld(arm.upper, AnimRig.worldQ(arm.upper).slerp(upperQ, total));
+        const foreQ = blend((aim) => orientBone(arm.foreDir, arm.foreHinge, toWorld(aim.fore), toWorld(aim.hinge)));
+        AnimRig.setWorld(arm.elbow, AnimRig.worldQ(arm.elbow).slerp(foreQ, total));
+        // The wrist straightens (KayKit's cocks the fist out from a chibi's short forearm), and a
+        // fist with something in it at rest tips its point down toward the ground.
+        arm.hand.quaternion.slerp(arm.handRest, total);
+        arm.hand.updateWorldMatrix(false, true);
+        const wrist = poses.reduce((sum, p) => sum + p.wrist * p.w, 0);
+        if (wrist !== 0) AnimRig.turnInWorld(arm.hand, new THREE.Quaternion().setFromAxisAngle(toWorld(poses[0]!.aim.hinge), THREE.MathUtils.degToRad(wrist)));
       }
+    }
+    if (wDrive > 0) {
+      // Blend what drives the weapon (the stance fading into a swing and back).
+      const sum = drive.reduce((acc, d) => acc + d.w, 0);
+      const mix = { hand: new THREE.Vector3(), point: new THREE.Vector3(), edge: new THREE.Vector3() };
+      for (const d of drive) {
+        mix.hand.addScaledVector(d.hand, d.w / sum);
+        mix.point.addScaledVector(d.point, d.w / sum);
+        mix.edge.addScaledVector(d.edge, d.w / sum);
+      }
+      this.driveWeapon(mix, wDrive);
+      // The off-hand (a shield, a free fist) keeps out of the blade's way and balances the blow.
+      const off = swings.find((d) => d.off);
+      const armL = body.arms.find((a) => a.side > 0);
+      if (off?.off && armL && !this.style?.twoHanded) {
+        const shoulder = AnimRig.worldPos(armL.upper);
+        const elbowAt = AnimRig.worldPos(armL.elbow);
+        const length = elbowAt.distanceTo(shoulder) + AnimRig.worldPos(armL.hand).distanceTo(elbowAt);
+        const target = shoulder.clone().add(off.off.clone().applyQuaternion(AnimRig.bodyQ).multiplyScalar(length));
+        const handQ = AnimRig.worldQ(armL.hand);
+        target.lerp(AnimRig.worldPos(armL.hand), 1 - wSwing);
+        const pole = shoulder.clone().add(new THREE.Vector3(1, -0.6, -0.25).applyQuaternion(AnimRig.bodyQ).multiplyScalar(length));
+        this.reach(armL, target, pole);
+        // The shield keeps facing the way it faced in the guard.
+        AnimRig.setWorld(armL.hand, handQ);
+      }
+    }
+    const two = this.style?.twoHanded;
+    if (two && w2h > 0) {
+      const pole = body.arms.find((a) => a.side > 0);
+      const at = pole ? AnimRig.worldPos(pole.upper).add(new THREE.Vector3(1, -0.6, -0.25).applyQuaternion(AnimRig.bodyQ)) : undefined;
+      this.gripTwoHanded(w2h, two.leftAt, at);
+    } else if (w2h > 0) this.gripTwoHanded(w2h);
+  }
+
+  /** Each foot's slide speed in the swing now (leg lengths a second), for lifting it as it steps. */
+  private stepSpeed: [number, number] = [0, 0];
+
+  /**
+   * Stand the legs under a swing. The attack clips' legs were made for a chibi
+   * and for their own arm motion, so under a styled swing they are replaced:
+   * the hips stand where the bind pose has them, let down into SWING_STANCE,
+   * then shift and drop where the swing's keys put them and turn with part of
+   * its twist; each foot stands in the stance, steps forward by the key's step
+   * and lifts as it moves. The legs reach for their feet with a two-bone solve,
+   * the knees bending forward. Blended over the clip by `w`, so the stance
+   * comes in and goes out with the swing.
+   */
+  private footwork(pose: { hips: THREE.Vector3; feet: [number, number]; twist: number }, w: number): void {
+    const body = this.body;
+    const hips = body?.hips;
+    const legs = body?.stance;
+    const bind = body?.bind;
+    if (!hips || !legs || !bind || w <= 0) return;
+    const group = this.group;
+    const groupQ = AnimRig.worldQ(group);
+    const unit = bind.leg;
+    const inGroup = (v: THREE.Vector3) => group.localToWorld(v.clone());
+    // Where the clip has the feet now, to blend from.
+    const clipFeet = legs.map((leg) => ({ at: AnimRig.worldPos(leg.hand), q: AnimRig.worldQ(leg.hand) }));
+
+    if (!this.savedPos.has(hips)) this.savedPos.set(hips, hips.position.clone());
+    this.save(hips);
+    const hipsAt = bind.hipsAt.clone().add(new THREE.Vector3(0, -SWING_STANCE.hipsDown, 0).add(pose.hips).multiplyScalar(unit));
+    const hipsWorld = AnimRig.worldPos(hips).lerp(inGroup(hipsAt), w);
+    if (hips.parent) hips.position.copy(hips.parent.worldToLocal(hipsWorld));
+    const turn = THREE.MathUtils.degToRad(pose.twist * HIP_TWIST_SHARE);
+    const hipsQ = groupQ.clone().multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), turn)).multiply(bind.hipsQ);
+    AnimRig.setWorld(hips, AnimRig.worldQ(hips).slerp(hipsQ, w));
+
+    const forward = new THREE.Vector3(0, 0, 1).applyQuaternion(groupQ);
+    legs.forEach((leg, i) => {
+      const lift = Math.min(0.08, this.stepSpeed[i]! * STEP_LIFT);
+      const foot = bind.feet[i]!.at.clone().add(SWING_STANCE.feet[i]!.clone().add(new THREE.Vector3(0, lift, pose.feet[i]!)).multiplyScalar(unit));
+      const target = clipFeet[i]!.at.lerp(inGroup(foot), w);
+      const footQ = clipFeet[i]!.q.slerp(groupQ.clone().multiply(bind.feet[i]!.q), w);
+      // The knee bends forward, out over the toes.
+      const pole = AnimRig.worldPos(leg.elbow).addScaledVector(forward, unit);
+      this.save(leg.upper);
+      this.save(leg.elbow);
+      this.save(leg.hand);
+      this.reach(leg, target, pole);
+      AnimRig.setWorld(leg.hand, footQ);
+    });
+  }
+
+  /** The swing in progress, and the attack it faded out of. */
+  private swingNow: { action: THREE.AnimationAction; swing: Swing; lostAt: number | null } | null = null;
+
+  /**
+   * What drives the held weapon this frame, each with its weight: the style's
+   * swing for the attack clip playing (fading out over SWING_FADE once another
+   * clip takes over), and a two-hander's stance while standing or on the move.
+   */
+  private weaponDrive(now: number, wGait: number): WeaponDrive[] {
+    const out: WeaponDrive[] = [];
+    const style = this.style;
+    if (!style || !this.attached.r) return out;
+    const cur = this.current;
+    const swing = cur ? this.styleSwings.get(cur.getClip().name) : undefined;
+    if (cur && swing && this.swingNow?.action !== cur) this.swingNow = { action: cur, swing, lostAt: null };
+    const playing = this.swingNow;
+    if (playing) {
+      if (playing.action !== cur && playing.lostAt === null) playing.lostAt = now;
+      const w = playing.lostAt === null ? playing.action.getEffectiveWeight() : 1 - (now - playing.lostAt) / SWING_FADE;
+      if (w <= 0) this.swingNow = null;
+      else {
+        const s = sampleSwing(playing.swing, playing.action.time);
+        out.push({ ...s, edge: edgeAt(playing.swing, playing.action.time), w: Math.min(1, w), swing: true });
+        this.stepSpeed = [0, 1].map((i) => {
+          const ahead = sampleSwing(playing.swing, playing.action.time + 0.03).feet[i]!;
+          const behind = sampleSwing(playing.swing, playing.action.time - 0.03).feet[i]!;
+          return Math.abs(ahead - behind) / 0.06;
+        }) as [number, number];
+      }
+    }
+    if (style.twoHanded && style.hold) {
+      const w = Math.min(1, this.weightOf(this.idleName) + wGait) * (1 - Math.min(1, out[0]?.w ?? 0));
+      if (w > 0) {
+        const hold: Swing = [style.hold];
+        out.push({ ...sampleSwing(hold, 0), edge: edgeAt(hold, 0), w, swing: false });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Both fists on a two-hander. KayKit's two-handed clips hold the left fist
+   * further up the haft than the right, but on an adult's longer arms the
+   * copied rotations leave it hanging off to one side. The haft keeps the
+   * right fist's grip, turned part way toward the left palm when that fist is
+   * already up the haft; then the left hand closes on the free part of the
+   * haft (haftReach) as far from the right as the clip has it, at least
+   * TWO_HAND_GAP, above the right fist where there is room (a long haft) and
+   * below it where there is not (a sword's hilt under its guard),
+   * its arm reaching there with a two-bone solve that keeps the elbow bent
+   * the way the clip bent it, the fingers wrapping from the side they were on.
+   */
+  private gripTwoHanded(w: number, fixedAt?: number, pole?: THREE.Vector3): void {
+    const two = this.twoHand;
+    const body = this.body;
+    const armL = body?.arms.find((a) => a.side > 0);
+    const armR = body?.arms.find((a) => a.side < 0);
+    if (!two || !armL || !armR || !two.weapon.parent) return;
+    const grip = this.spec.grip;
+    const palm = (hand: THREE.Object3D, slot: "l" | "r") => hand.localToWorld(new THREE.Vector3(...grip[slot].position));
+    const unit = armR.hand.getWorldScale(new THREE.Vector3()).x;
+    const weaponAxis = () => new THREE.Vector3(0, 1, 0).applyQuaternion(AnimRig.worldQ(two.weapon)).normalize();
+
+    // Turn the haft toward the left palm when the clip already has that fist further along it
+    // (a turn of at most HAFT_TURN), so the weapon rides in both hands rather than one.
+    const a0 = weaponAxis();
+    const between = palm(armL.hand, "l").sub(palm(armR.hand, "r"));
+    const apart = between.length() / unit;
+    const longHaft = two.up * two.weapon.getWorldScale(new THREE.Vector3()).y >= (TWO_HAND_GAP + 0.05) * unit;
+    if (fixedAt === undefined && longHaft && between.dot(a0) > 0 && apart > 0.08) {
+      const toward = between.normalize();
+      const angle = Math.min(a0.angleTo(toward), HAFT_TURN);
+      const turnAxis = new THREE.Vector3().crossVectors(a0, toward);
+      if (turnAxis.lengthSq() > 1e-8) {
+        const lay = THREE.MathUtils.smoothstep(apart, 0.08, 0.2) * w;
+        this.save(armR.hand);
+        AnimRig.setWorld(armR.hand, new THREE.Quaternion().setFromAxisAngle(turnAxis.normalize(), angle * lay).multiply(AnimRig.worldQ(armR.hand)));
+      }
+    }
+
+    // Where the left palm closes on it.
+    const axis = weaponAxis();
+    const scale = two.weapon.getWorldScale(new THREE.Vector3()).y;
+    const palmR = palm(armR.hand, "r");
+    const proj = palm(armL.hand, "l").sub(palmR).dot(axis);
+    const minGap = TWO_HAND_GAP * unit;
+    const half = 0.05 * unit;
+    const room = { up: two.up * scale - half, down: two.down * scale - half };
+    // The left fist goes on the free haft a hand or more from the right: on the side the clip has
+    // it if there is room there (KayKit's hold it above), otherwise on the other (below a sword's guard).
+    const fits = (side: "up" | "down") => room[side] >= minGap;
+    const side = fits(proj >= 0 ? "up" : "down") ? (proj >= 0 ? "up" : "down") : fits("up") ? "up" : fits("down") ? "down" : "up";
+    const at =
+      fixedAt !== undefined
+        ? fixedAt * unit
+        : side === "up"
+          ? THREE.MathUtils.clamp(proj, minGap, Math.max(minGap, room.up))
+          : -THREE.MathUtils.clamp(-proj, minGap, Math.max(minGap, room.down));
+    const target = palmR.add(axis.clone().multiplyScalar(at));
+
+    // The left hand's turn: the haft along the grip's length axis, the fingers where they were.
+    const lengthL = new THREE.Vector3(0, 1, 0).applyEuler(new THREE.Euler(...grip.l.rotation));
+    const fingersL = new THREE.Vector3(...grip.l.position).normalize();
+    const fingersNow = fingersL.clone().applyQuaternion(AnimRig.worldQ(armL.hand));
+    const handQ = orientBone(lengthL, fingersL, axis, fingersNow);
+    const wristTarget = target.sub(new THREE.Vector3(...grip.l.position).multiplyScalar(unit).applyQuaternion(handQ));
+    const wrist = AnimRig.worldPos(armL.hand);
+    wristTarget.lerp(wrist, 1 - w);
+
+    // Reach for it.
+    this.reach(armL, wristTarget, pole ?? AnimRig.worldPos(armL.elbow));
+    AnimRig.setWorld(armL.hand, AnimRig.worldQ(armL.hand).slerp(handQ, w));
+  }
+
+  /**
+   * Bend an arm so its wrist lands on a target (or as near as it reaches), the
+   * elbow toward `pole`: the upper arm and forearm each swing the shortest way
+   * onto the solved line, keeping the twist they had.
+   */
+  private reach(arm: { upper: THREE.Object3D; elbow: THREE.Object3D; hand: THREE.Object3D }, wristTarget: THREE.Vector3, pole: THREE.Vector3): void {
+    const shoulder = AnimRig.worldPos(arm.upper);
+    const elbowAt = AnimRig.worldPos(arm.elbow);
+    const wrist = AnimRig.worldPos(arm.hand);
+    const solved = solveElbow(shoulder, elbowAt.distanceTo(shoulder), wrist.distanceTo(elbowAt), wristTarget, pole);
+    this.save(arm.upper);
+    this.save(arm.elbow);
+    this.save(arm.hand);
+    AnimRig.turnInWorld(arm.upper, new THREE.Quaternion().setFromUnitVectors(elbowAt.clone().sub(shoulder).normalize(), solved.elbow.clone().sub(shoulder).normalize()));
+    const elbowNow = AnimRig.worldPos(arm.elbow);
+    AnimRig.turnInWorld(arm.elbow, new THREE.Quaternion().setFromUnitVectors(AnimRig.worldPos(arm.hand).sub(elbowNow).normalize(), solved.wrist.clone().sub(elbowNow).normalize()));
+  }
+
+  /**
+   * Carry the weapon in the right fist along a style's path (see swings.ts):
+   * the fist goes where the key puts it, measured from the right shoulder in
+   * arm lengths in the body's frame, the weapon's length points the key's way
+   * with its head (edge) facing where the tip is travelling, and the arm
+   * reaches there with the elbow out and down. Weighted over the clip's arm.
+   */
+  private driveWeapon(pose: { hand: THREE.Vector3; point: THREE.Vector3; edge: THREE.Vector3 }, w: number): void {
+    const armR = this.body?.arms.find((a) => a.side < 0);
+    const weapon = this.attached.r;
+    if (!armR || !weapon || w <= 0) return;
+    const toWorld = (v: THREE.Vector3) => v.clone().applyQuaternion(AnimRig.bodyQ);
+    const shoulder = AnimRig.worldPos(armR.upper);
+    const elbowAt = AnimRig.worldPos(armR.elbow);
+    const length = elbowAt.distanceTo(shoulder) + AnimRig.worldPos(armR.hand).distanceTo(elbowAt);
+    const grip = shoulder.clone().add(toWorld(pose.hand).multiplyScalar(length));
+    // The weapon's frame: its length up +Y, its head (rolled to the fingers, -X) along the edge.
+    const y = toWorld(pose.point).normalize();
+    const edge = toWorld(pose.edge);
+    const x = edge.sub(y.clone().multiplyScalar(edge.dot(y))).negate();
+    if (x.lengthSq() < 1e-8) x.set(1, 0, 0).applyQuaternion(AnimRig.bodyQ);
+    x.normalize();
+    const z = new THREE.Vector3().crossVectors(x, y).normalize();
+    x.crossVectors(y, z);
+    const weaponQ = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(x, y, z));
+    const handQ = weaponQ.multiply(weapon.quaternion.clone().invert());
+    const handScale = armR.hand.getWorldScale(new THREE.Vector3());
+    const wristTarget = grip.sub(weapon.position.clone().multiply(handScale).applyQuaternion(handQ));
+    wristTarget.lerp(AnimRig.worldPos(armR.hand), 1 - w);
+    // The elbow out to the side and down, a little back: where it rides through a swing.
+    const pole = shoulder.clone().add(toWorld(new THREE.Vector3(-1, -0.6, -0.25)).multiplyScalar(length));
+    this.reach(armR, wristTarget, pole);
+    AnimRig.setWorld(armR.hand, AnimRig.worldQ(armR.hand).slerp(handQ, w));
+  }
+
+  /** Hold and swing a held weapon by its kind (swings.ts), or by the clips (null). */
+  setWeaponStyle(style: WeaponStyle | null): void {
+    this.style = style;
+    this.styleSwings = new Map();
+    if (!style) return;
+    for (const [id, swing] of Object.entries(style.swings) as [ClipId, Swing][]) {
+      const name = this.clipName(id);
+      if (name) this.styleSwings.set(name, swing);
     }
   }
 
+  /** Put a two-handed weapon (held in the right fist) in both hands, or let go with the left (null). */
+  setTwoHandGrip(weapon: THREE.Object3D | null): void {
+    if (!weapon) {
+      this.twoHand = null;
+      return;
+    }
+    this.twoHand = { weapon, ...haftReach(heldPoints(weapon)) };
+    if (!this.body) this.body = this.measureBody();
+  }
+
   private restorePose(): void {
-    if (!this.posed) return;
-    for (const [bone, q] of this.posed.saved) bone.quaternion.copy(q);
-    this.posed.saved.clear();
+    for (const [bone, q] of this.saved) bone.quaternion.copy(q);
+    this.saved.clear();
+    for (const [bone, p] of this.savedPos) bone.position.copy(p);
+    this.savedPos.clear();
   }
 
   /**
@@ -395,6 +874,11 @@ class AnimRig implements ModelRig {
     if (!obj) return;
     gripInto(socket, this.spec.grip[slot], obj);
   }
+}
+
+/** An animated rig over any character instance (the dev proxy figure builds one without the kits). */
+export function makeAnimRig(inst: CharacterInstance, spec: RigSpec, idle: ClipId, walk: ClipId) {
+  return new AnimRig(inst, spec, idle, walk);
 }
 
 /** Held caster orb: a flat-shaded sphere floating just above the fist. */
@@ -471,6 +955,8 @@ interface SyntyWeaponLook {
   twoHanded: boolean;
   /** The basic swing: the flat one-handed slice unless a row asks for the chop; bows shoot. */
   swing?: "chop" | "slice" | "shoot";
+  /** How it is held and swung (swings.ts): its own swings in place of the clips' arms. */
+  kind?: WeaponKind;
   /** The hand that holds it: the right unless the row says left (a bow rides the left fist). */
   hand?: "l";
   /** Hand-tuned corrections on top of the grip (the viewer's grip tuner prints these):
@@ -494,14 +980,14 @@ const CROSSBOW_ADJUST: SyntyWeaponLook["adjust"] = {
 };
 
 const SYNTY_WEAPONS: Record<string, SyntyWeaponLook> = {
-  rusted_blade: { kit: "viking_weapons", node: "Wep_Sword_02", twoHanded: false },
-  kingsbane: { kit: "viking_weapons", node: "Wep_Sword_04", twoHanded: false },
-  hatchet: { kit: "viking_weapons", node: "Wep_Axe_01", twoHanded: false },
-  twin_fang: { kit: "viking_weapons", node: "Wep_Knife_01", twoHanded: false },
-  war_maul: { kit: "viking_weapons", node: "Wep_Hammer_01", twoHanded: true },
-  grave_scythe: { kit: "viking_weapons", node: "Wep_Axe_04", twoHanded: true },
-  dire_flail: { kit: "viking_weapons", node: "Wep_Axe_02", twoHanded: true },
-  moon_glaive: { kit: "viking_weapons", node: "Wep_Spear_02", twoHanded: true },
+  rusted_blade: { kit: "viking_weapons", node: "Wep_Sword_02", twoHanded: false, kind: "sword" },
+  kingsbane: { kit: "viking_weapons", node: "Wep_Sword_04", twoHanded: false, kind: "sword" },
+  hatchet: { kit: "viking_weapons", node: "Wep_Axe_01", twoHanded: false, kind: "axe" },
+  twin_fang: { kit: "viking_weapons", node: "Wep_Knife_01", twoHanded: false, kind: "knife" },
+  war_maul: { kit: "viking_weapons", node: "Wep_Hammer_01", twoHanded: true, kind: "heavy" },
+  grave_scythe: { kit: "viking_weapons", node: "Wep_Axe_04", twoHanded: true, kind: "heavy" },
+  dire_flail: { kit: "viking_weapons", node: "Wep_Axe_02", twoHanded: true, kind: "heavy" },
+  moon_glaive: { kit: "viking_weapons", node: "Wep_Spear_02", twoHanded: true, kind: "spear" },
   // crossbows: the POLYGON Bow and Crossbow pack's, in the right fist; a quarter turn
   // about the forearm levels it at the chest while the ranged clips play
   short_bow: { kit: "crossbow_weapons", node: "Wep_Crossbow_01", twoHanded: true, swing: "shoot", adjust: CROSSBOW_ADJUST, muzzle: CROSSBOW_MUZZLE, scale: 0.8 },
@@ -524,7 +1010,41 @@ const SYNTY_WEAPONS: Record<string, SyntyWeaponLook> = {
  * origin, so the tip is whichever Y end of its bounds lies farther out.
  */
 function farEnd(wrapper: THREE.Object3D): THREE.Vector3 {
-  // Measure detached: the bounds come out in world space, so the hand it hangs from must not count.
+  const box = measureDetached(wrapper);
+  const y = Math.abs(box.max.y) >= Math.abs(box.min.y) ? box.max.y : box.min.y;
+  return new THREE.Vector3((box.min.x + box.max.x) / 2, y, (box.min.z + box.max.z) / 2);
+}
+
+/**
+ * Slide a held piece along its length so the fist closes `fromButt` (hand-bone
+ * units) above its butt end: a two-hander pivoted mid-haft is otherwise held
+ * at its middle with both fists bunched there.
+ */
+export function slideGripToButt(wrapper: THREE.Object3D, fromButt: number, scale: number): void {
+  const model = wrapper.children[0];
+  if (!model) return;
+  const butt = -measureDetached(wrapper).min.y;
+  model.position.y += butt - fromButt / scale;
+}
+
+/** Every vertex of a held wrapper's piece, in the wrapper's own frame. */
+function heldPoints(wrapper: THREE.Object3D): THREE.Vector3[] {
+  wrapper.updateMatrixWorld(true);
+  const toWrapper = wrapper.matrixWorld.clone().invert();
+  const points: THREE.Vector3[] = [];
+  wrapper.traverse((obj) => {
+    if (!(obj instanceof THREE.Mesh)) return;
+    const pos = obj.geometry.getAttribute("position");
+    if (!pos) return;
+    const m = toWrapper.clone().multiply(obj.matrixWorld);
+    for (let i = 0; i < pos.count; i++) points.push(new THREE.Vector3().fromBufferAttribute(pos, i).applyMatrix4(m));
+  });
+  return points;
+}
+
+/** A held wrapper's bounds in its own frame. Measured detached: the bounds come out in world
+ * space, so the hand it hangs from must not count. */
+function measureDetached(wrapper: THREE.Object3D): THREE.Box3 {
   const saved = { p: wrapper.position.clone(), q: wrapper.quaternion.clone(), s: wrapper.scale.clone(), parent: wrapper.parent };
   saved.parent?.remove(wrapper);
   wrapper.position.set(0, 0, 0);
@@ -537,8 +1057,7 @@ function farEnd(wrapper: THREE.Object3D): THREE.Vector3 {
   wrapper.scale.copy(saved.s);
   saved.parent?.add(wrapper);
   wrapper.updateMatrixWorld(true);
-  const y = Math.abs(box.max.y) >= Math.abs(box.min.y) ? box.max.y : box.min.y;
-  return new THREE.Vector3((box.min.x + box.max.x) / 2, y, (box.min.z + box.max.z) / 2);
+  return box;
 }
 
 /** The tuned seat and scale the game gives a kit piece, if a weapon look uses it (the viewer's tuner starts from these). */
@@ -590,6 +1109,8 @@ function makeSyntyHero(inst: CharacterInstance, kits: Kits): HeroModelRig {
   let twoHanded = false;
   let armed = false;
   let swing: "chop" | "slice" | "shoot" = "slice";
+  /** How the held weapon is swung by its kind, if it has one. */
+  let style: WeaponStyle | null = null;
   /** The held weapon and its seat: the grip, its tuned adjustments, and which pose it sits in now. */
   let held: {
     model: THREE.Object3D;
@@ -672,6 +1193,13 @@ function makeSyntyHero(inst: CharacterInstance, kits: Kits): HeroModelRig {
       }
       rig.attach(slot, model);
       if (slot === "l") rig.attach("r", null);
+      // A two-handed melee weapon is held in both fists; the crossbow keeps its tuned seat.
+      style = look.kind && model && slot === "r" ? WEAPON_STYLES[look.kind] : null;
+      // A styled two-hander slides in the fist toward its butt, leaving the haft above for the
+      // right hand's reach and below it for the left.
+      if (model && style?.twoHanded) slideGripToButt(model, style.twoHanded.rightFromButt, look.scale ?? 1);
+      rig.setTwoHandGrip(model && twoHanded && swing !== "shoot" && slot === "r" ? model : null);
+      rig.setWeaponStyle(style);
       held = model
         ? { model, slot, scale: look.scale ?? 1, adjust: look.adjust, pose: null, tip: look.muzzle ? new THREE.Vector3(...look.muzzle) : farEnd(model) }
         : null;
@@ -679,6 +1207,9 @@ function makeSyntyHero(inst: CharacterInstance, kits: Kits): HeroModelRig {
       twoHanded = false;
       held = null;
       rig.attach("r", null);
+      rig.setTwoHandGrip(null);
+      style = null;
+      rig.setWeaponStyle(null);
       rig.setIdle("idle");
     }
   };
@@ -690,6 +1221,7 @@ function makeSyntyHero(inst: CharacterInstance, kits: Kits): HeroModelRig {
   hero.attackClip = () => {
     if (!armed) return rig.pick(UNARMED_SWINGS);
     if (swing === "shoot") return "shoot";
+    if (style) return rig.pick(styleSwings(style));
     return rig.pick(twoHanded ? TWO_HANDED_SWINGS : ONE_HANDED_SWINGS);
   };
   const axis = new THREE.Vector3();

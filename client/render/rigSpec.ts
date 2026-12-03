@@ -1,3 +1,5 @@
+import type { ArmPose } from "./armPose";
+
 /**
  * What the scene asks a character rig to do, independent of which model set
  * the rig was built from. Each model family maps these to its own clip names,
@@ -19,6 +21,8 @@ export type ClipId =
   | "attackChop1h"
   /** A one-handed cut from high to low, alternated with the flat slice. */
   | "attackDiagonal1h"
+  /** A one-handed thrust. */
+  | "attackStab1h"
   /** A flat one-handed cut, the monsters' default swing. */
   | "slash"
   | "attack2h"
@@ -50,6 +54,8 @@ export type BoneRole =
   | "hips"
   | "upperArmL"
   | "upperArmR"
+  | "upperLegL"
+  | "upperLegR"
   | "lowerLegL"
   | "lowerLegR";
 
@@ -79,9 +85,11 @@ export interface RigSpec {
   walkSpeedRef: number;
   /** Per-gait overrides of walkSpeedRef, for gaits that cover ground at another rate. */
   gaitSpeedRefs?: Partial<Record<ClipId, number>>;
-  /** How a gait is reposed on top of its clip (KayKit's chibi runs upright with its arms wide
-   * and its elbows swinging far back; on a human that reads as skipping, not charging). */
+  /** How a gait leans on top of its clip (KayKit's chibi runs bolt upright). */
   gaitPose?: Partial<Record<ClipId, GaitPose>>;
+  /** Arms posed by the body rather than taken from the clip (see armPose.ts): at rest, per gait,
+   * and carrying a two-handed weapon on the move. */
+  armPose?: ArmPoses;
 }
 
 export interface GaitPose {
@@ -89,17 +97,18 @@ export interface GaitPose {
   lean?: number;
   /** Share (0 to 1) of the lean the head takes back, so the eyes stay on what is ahead. */
   headUp?: number;
-  /** Degrees the forearms bend up at the elbow, bringing the fists up in front. */
-  elbowBend?: number;
-  /** Degrees the upper arms turn in toward the body, about its forward axis. */
-  tuck?: number;
-  /** Degrees the upper arms are carried forward, about the body's side axis. */
-  forward?: number;
-  /** Share (0 to 1) of an elbow's swing behind the shoulder taken back out, so the backswing stays short. */
-  easeBack?: number;
-  /** Share (0 to 1) of the tuck kept once an elbow swings well behind the shoulder: a tucked arm
-   * behind the back crosses in over the backside, so the tuck lets go as the arm goes back. */
-  tuckBehind?: number;
+}
+
+export interface ArmPoses {
+  /** Standing in the plain idle. */
+  idle?: ArmPose;
+  /** Per gait clip (walk, run, shamble). */
+  gait?: Partial<Record<ClipId, ArmPose>>;
+  /** On the move with a two-handed weapon: each arm its own place on the haft. */
+  carry2h?: { l: ArmPose; r: ArmPose };
+  /** The left arm during a one-handed swing: drawn in as a guard (or holding the shield up)
+   * instead of flung out wide for balance as the chibi clips throw it. */
+  guard?: ArmPose;
 }
 
 /** Cells per second at which a gait clip plays at 1x on this rig. */
@@ -120,6 +129,7 @@ const KAYKIT_CLIPS = {
   attack1h: "1H_Melee_Attack_Slice_Horizontal",
   attackChop1h: "1H_Melee_Attack_Chop",
   attackDiagonal1h: "1H_Melee_Attack_Slice_Diagonal",
+  attackStab1h: "1H_Melee_Attack_Stab",
   slash: "1H_Melee_Attack_Slice_Horizontal",
   attack2h: "2H_Melee_Attack_Chop",
   attackStab2h: "2H_Melee_Attack_Stab",
@@ -157,6 +167,8 @@ const SYNTY_BONES: Record<BoneRole, string> = {
   hips: "Hips",
   upperArmL: "Shoulder_L",
   upperArmR: "Shoulder_R",
+  upperLegL: "UpperLeg_L",
+  upperLegR: "UpperLeg_R",
   lowerLegL: "LowerLeg_L",
   lowerLegR: "LowerLeg_R",
 };
@@ -176,6 +188,7 @@ const GOBLIN_FALLBACKS: Record<ClipId, string> = {
   attack1h: "Idle_Fidget_Swipe",
   attackChop1h: "Idle_Fidget_Swipe",
   attackDiagonal1h: "Idle_Fidget_Swipe",
+  attackStab1h: "Idle_Fidget_Swipe",
   slash: "Idle_Fidget_Swipe",
   attack2h: "Idle_Fidget_Swipe",
   attackStab2h: "Idle_Fidget_Swipe",
@@ -210,10 +223,31 @@ function withFallbacks(preferred: Partial<Record<ClipId, string>>): Record<ClipI
  * cells per second; the feet keep their grip on the ground at any speed.
  */
 const KAYKIT_RUN_SPEED_REF = 2.25;
-/** Running_B runs upright, swings the arms well clear of the body even after the converter's relax
- * turn, and drives the elbows far behind the back. The run leans into its stride with the head up,
- * the arms pulled in and forward, and the fists pumped up in front: a charge, not a jog. */
-const KAYKIT_RUN_POSE: GaitPose = { lean: 14, headUp: 0.6, elbowBend: 25, tuck: 22, forward: 10, easeBack: 0.55, tuckBehind: 0.25 };
+/** Running_B runs bolt upright: the chest leans into the stride and the head stays up. */
+const KAYKIT_RUN_POSE: GaitPose = { lean: 10, headUp: 0.7 };
+
+/**
+ * The arms of an adult body, replacing the chibi clips' (see armPose.ts). At
+ * rest they hang at the sides, just clear of the hips, the elbows soft. A
+ * runner's upper arms swing from the shoulder against the opposite leg, more
+ * behind than in front, the elbows held near a right angle and the fists
+ * crossing in toward the midline in front; a walker's swing short and loose. The undead shamble keeps its reaching arms.
+ * Carrying a two-hander on the move, the weapon rides across the body: the
+ * right fist low by the hip, the left high in front (the two-hand grip then
+ * puts it on the haft). Swinging one-handed, the free arm comes in as a guard.
+ */
+const HUMAN_ARMS: ArmPoses = {
+  idle: { abduct: 9, forward: 3, elbow: 14, breathe: 1.2, wristHolding: -32 },
+  gait: {
+    run: { abduct: 11, forward: -6, swing: 32, elbow: 86, elbowSwing: 14, inward: 22, twist: 6 },
+    walk: { abduct: 8, forward: 0, swing: 16, elbow: 18, elbowSwing: 10, inward: 6, twist: 3 },
+  },
+  guard: { abduct: 16, forward: 28, elbow: 100, inward: 48 },
+  carry2h: {
+    r: { abduct: 14, forward: 6, swing: 5, elbow: 70, elbowSwing: 4, inward: 30, twist: 2 },
+    l: { abduct: 4, forward: 22, swing: 5, elbow: 105, elbowSwing: 4, inward: 40 },
+  },
+};
 
 /** Humans on the Synty rig (Vikings): the KayKit suite retargeted, goblin clips as backup. */
 export const SYNTY_HUMAN_RIG: RigSpec = {
@@ -224,6 +258,7 @@ export const SYNTY_HUMAN_RIG: RigSpec = {
   walkSpeedRef: 3,
   gaitSpeedRefs: { run: KAYKIT_RUN_SPEED_REF },
   gaitPose: { run: KAYKIT_RUN_POSE },
+  armPose: HUMAN_ARMS,
 };
 
 /** Goblins keep their own hunched idle and gait; swings, casts and deaths come from the KayKit copies. */
@@ -257,6 +292,8 @@ export const SYNTY_DUNGEON_RIG: RigSpec = {
     hips: "pelvis",
     upperArmL: "upperarm_l",
     upperArmR: "upperarm_r",
+    upperLegL: "thigh_l",
+    upperLegR: "thigh_r",
     lowerLegL: "calf_l",
     lowerLegR: "calf_r",
   },
@@ -269,4 +306,6 @@ export const SYNTY_DUNGEON_RIG: RigSpec = {
   walkSpeedRef: 3,
   gaitSpeedRefs: { run: KAYKIT_RUN_SPEED_REF },
   gaitPose: { run: KAYKIT_RUN_POSE },
+  // The undead keep their menacing combat stance at rest; on the move they swing like the living.
+  armPose: { gait: HUMAN_ARMS.gait },
 };

@@ -15,6 +15,11 @@ from Blizzard). Flat-shaded low-poly isometric WebGL, kill → loot → equip co
   or tick "arm everyone". A URL can open a scene: `?q=Warrior%20Male%2001&sel=viking_realm/
   Warrior_Male_01&r=viking_weapons/Wep_Sword_02&l=viking_weapons/Wep_Shield_Set_01&wear=...
   &clip=...&arm=1`; `window.__viewer` exposes lives, camera and scene for console tuning.
+- **Proxy figure:** `http://localhost:5197/proxy.html` on the dev server (needs no Synty pack, so it
+  works in a cloud checkout): a jointed mannequin with a Viking's proportions on Synty-named bones and
+  Synty's hand frames, playing the KayKit clips retargeted the converter's way, driven by the game's
+  `AnimRig`, holding KayKit weapons. `window.__proxy.strip({ gait, clip, weapon, view, frames, span })`
+  renders one motion over time as a row of figures (views `game`, `side`, `front`, `back`).
 - **UI art:** `bun run assets:ui` copies every PNG of the licensed UI packs unzipped under
   `assets-src/synty/fantasy_screens/`, `assets-src/synty/fantasy_warrior_hud/` and
   `assets-src/assetsmithy/` (the 608 Fantasy Icons set; demo screenshots excepted) into
@@ -105,7 +110,31 @@ HUD. The renderer reads sim state; it never reaches into sim internals to mutate
   around the aim. The camp gate keeps an open apron outside it (`GATE_APRON_DEPTH`/`_HALF` in
   `sim/zone.ts`), where the palisade dressing stands a big torch either side of the way in.
 - `client/render/` — Three.js scene, meshes, input raycast, damage numbers.
-  `rigSpec.ts` is the seam between the scene and any model set: the scene asks rigs for
+  `armPose.ts` poses the arms by the body instead of by KayKit's chibi clips (whose arms float out
+  from adult sides): each rig spec's `armPose` gives the arms at rest, per gait (swung from the
+  shoulder against the opposite thigh, the stride read off the thighs), carrying a two-hander, and the
+  free arm's guard during one-handed swings, as directions in the torso's frame; each bone's rest
+  direction and elbow hinge come from the bind pose, so no rig's bone frames are hard-coded. A
+  two-handed weapon (`AnimRig.setTwoHandGrip`) puts the left fist on the free part of its haft
+  (`haftReach`) with a two-bone reach. `swings.ts` gives each weapon kind (a `SyntyWeaponLook`'s `kind`: sword, axe, knife,
+  heavy, spear) its own ready stance and attack swings, authored as the weapon's path: keys of the
+  right fist's place (arm lengths from the right shoulder, body frame), the way the weapon points,
+  and the chest's twist and lean, in clip seconds with the blow on `CONTACT` (0.32 s, when the sim
+  lands it at the hero's 1.6x swing speed); the weapon speeds into that key rather than settling on
+  it, and the edge faces the tip's travel. The rig reaches the arms to the fist (`driveWeapon`), a
+  styled two-hander is slid to be held near its butt (`slideGripToButt`) with the left fist at the
+  style's `leftAt` on the haft, and the hero's `attackClip` draws from the style's swings. The clip
+  still plays under it for the head and spine. Keys also move the body around the weapon: `off` puts a one-handed
+  fighter's shield or free fist (from the left shoulder, arm lengths) out of the blade's path,
+  `hips` shifts and drops the hips (leg lengths) and `feet` steps each foot forward; the rig's
+  `footwork` replaces the attack clip's legs with its own: a fighting stance off the bind pose
+  (`SWING_STANCE`, the left foot ahead and the hips let down) plus the keys' step, the feet reached
+  with a two-bone leg solve, and the hips take `HIP_TWIST_SHARE` of the chest's twist. Moving can't
+  cancel an attack before its blow lands (`cancelFrom`): the hero is often still easing out of a
+  step when the swing arrives. Check them with the proxy strip
+  (`styled: false` shows the clip's own arms, `shield: true` adds a round shield) and
+  `window.__proxy.clearance({ clip, weapon })`, which lists the blade's distance from the shield
+  through a swing (0 where they cross). `rigSpec.ts` is the seam between the scene and any model set: the scene asks rigs for
   semantic clips (`death`, `cast`, `attack2h`...) and bone roles (`handR`, `head`...), and each
   family's `RigSpec` maps them to its own names and weapon grip. `models.ts` loads the Synty
   kits (the only models; a missing kit throws with the kit's name and the lobby shows it) and
